@@ -269,6 +269,12 @@ pub(crate) fn display_version(s: &App) -> String {
 #[cfg(windows)]
 pub mod apply {
     pub fn run_if_asked() {
+        if super::build_channel() == "win7-compact" {
+            if std::env::args().nth(1).as_deref() == Some("--apply-update") {
+                std::process::exit(1);
+            }
+            return;
+        }
         // The helper is the new version's own executable (a hard link to it): what it reads of
         // itself while it waits for the old version to exit is in memory when it starts the new one.
         if std::env::args().nth(1).as_deref() == Some("--apply-update") {

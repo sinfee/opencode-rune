@@ -55,6 +55,9 @@ fn release_id() -> &'static str {
 }
 
 fn pr_id() -> String {
+    if option_env!("OPENCODE_RUNE_BUILD_CHANNEL") == Some("win7-compact") {
+        return format!("{APP_ID}.thk");
+    }
     match option_env!("OPENCODE_RUNE_BUNDLE_ID").and_then(|id| id.strip_prefix("anomaly.opencode-rune.pr.")) {
         Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => format!("{APP_ID}.pr-{n}"),
         // Stable and beta are apps of their own beside dev's (`win_install::side_by_side`), each

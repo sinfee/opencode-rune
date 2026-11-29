@@ -41,6 +41,18 @@ pub(super) fn service_env(isolated: bool) -> BTreeMap<String, String> {
     env.insert("OPENCODE_EXPERIMENTAL_FILEWATCHER".into(), "true".into());
     env.insert("OPENCODE_CLIENT".into(), "desktop".into());
 
+    if crate::updater::build_channel() == "win7-compact" && let Some(state) = super::service::state_dir() {
+        // 与桌面探测同一服务登记目录，避免接管 V2 桌面已经启动的后台进程。
+        env.insert("XDG_STATE_HOME".into(), state.to_string_lossy().into_owned());
+        env.insert("OPENCODE_WIN7".into(), "1".into());
+        env.insert("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into());
+        #[cfg(windows)]
+        if harness_log::legacy_windows() {
+            env.insert("NODE_SKIP_PLATFORM_CHECK".into(), "1".into());
+        } else {
+            env.remove("NODE_SKIP_PLATFORM_CHECK");
+        }
+    }
     if isolated && let Some(data) = crate::dirs::data() {
         env.insert("XDG_STATE_HOME".into(), data.to_string_lossy().into_owned());
     }

@@ -93,6 +93,10 @@ pub(super) fn resolve(env: &BTreeMap<String, String>, isolated: bool) -> Result<
 /// (packages/desktop/src/main/service/sidecar-probe.ts:18-36). Returns None when no bundled
 /// CLI is present or when running on the beta channel.
 pub(super) fn bundled_probe_version() -> Option<String> {
+    #[cfg(windows)]
+    if crate::updater::build_channel() == "win7-compact" {
+        return option_env!("OPENCODE_RUNE_BACKEND_VERSION").map(str::to_owned);
+    }
     if build_channel() == "beta" {
         return None;
     }
@@ -204,6 +208,19 @@ pub(super) fn clean_stages(staged_binary: &Path, keep: &[String]) {
 }
 
 fn resolve_uncached(env: &BTreeMap<String, String>, isolated: bool) -> Result<ResolvedCli, String> {
+    #[cfg(windows)]
+    if crate::updater::build_channel() == "win7-compact" {
+        // 直接启动同包 Node，让被管理进程的 PID 与服务登记一致。CLI 入口会加载包内工具查找规则。
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let base = exe.with_file_name("resources").join("win7");
+        let node = base.join(if harness_log::legacy_windows() { "node/node.exe" } else { "app/modern-node/node.exe" });
+        let entry = base.join("app/opencode.mjs");
+        let path = |file: &Path| file.to_str().filter(|_| file.is_file()).map(str::to_owned)
+            .ok_or_else(|| format!("Bundled OpenCode runtime file is missing: {}", file.display()));
+        let command = vec![path(&node)?, "--experimental-ffi".into(), "--use-system-ca".into(), path(&entry)?];
+        return Ok(ResolvedCli { version: bundled_probe_version(), command, staged_binary: None, bundled: true });
+    }
+
     // 1. Development CLI override (desktop-cli.ts:55-68).
     if !packaged()
         && let Some(dev_dir) = env.get("OPENCODE_DESKTOP_CLI_DEV").map(String::as_str).filter(|s| !s.is_empty())

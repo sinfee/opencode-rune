@@ -312,6 +312,11 @@ mod native {
 
         /// No engine can drive live tabs in this build (`Unsupported` or `Fault::NotPublished`).
         pub(crate) fn browser_unsupported(&self) -> bool {
+            #[cfg(windows)]
+            if harness_log::legacy_windows() {
+                // Win7 链接改用随包 Chromium，内置 CEF 需要单独验收。
+                return true;
+            }
             !self.use_mock_browser() && matches!(
                 self.workspace_panes.browser.host.status(),
                 EngineStatus::Unsupported | EngineStatus::Failed(browser_pane::Failure { fault: browser_pane::Fault::NotPublished, .. })

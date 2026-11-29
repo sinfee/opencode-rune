@@ -57,9 +57,10 @@ pub(super) fn subscribe(wake: rune::Waker) -> Option<Arc<Change>> {
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
     use std::sync::atomic::AtomicI32;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MibAddInstance, MibDeleteInstance, GetNetworkConnectivityHint, NotifyIpInterfaceChange, NotifyNetworkConnectivityHintChange};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MibAddInstance, MibDeleteInstance, NotifyIpInterfaceChange, PNETWORK_CONNECTIVITY_HINT_CHANGE_CALLBACK};
     use windows_sys::Win32::Networking::WinSock::{AF_UNSPEC, NL_NETWORK_CONNECTIVITY_HINT};
-    use windows_sys::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, PowerRegisterSuspendResumeNotification};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use windows_sys::Win32::System::Power::DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS;
     use windows_sys::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND};
     static WINDOWS: Mutex<Vec<Weak<Change>>> = Mutex::new(Vec::new());
     static WATCH: OnceLock<bool> = OnceLock::new();
@@ -106,18 +107,36 @@ pub(super) fn subscribe(wake: rune::Waker) -> Option<Arc<Change>> {
         let mut handle: HANDLE = std::ptr::null_mut();
         // SAFETY: `NL_NETWORK_CONNECTIVITY_HINT` is a plain C struct valid when zeroed.
         let mut now: NL_NETWORK_CONNECTIVITY_HINT = unsafe { std::mem::zeroed() };
-        // SAFETY: `&mut now` is a valid, aligned out-pointer for `GetNetworkConnectivityHint`.
-        if unsafe { GetNetworkConnectivityHint(&mut now) } == NO_ERROR {
-            LEVEL.store(now.ConnectivityLevel, Ordering::Release);
-        }
-        // SAFETY: `reach_changed` is a plain `extern "system"` callback touching only `LEVEL` and `BELL`; `&mut handle` is a valid out-pointer kept for the process's life.
-        let net = unsafe { NotifyNetworkConnectivityHintChange(Some(reach_changed), std::ptr::null(), false, &mut handle) } == NO_ERROR
+        // 只从系统目录加载可选导出。签名与 Windows SDK 一致，回调和模块均保留到进程退出。
+        let modern_network = unsafe {
+            type GetHint = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
+            type SubscribeHint = unsafe extern "system" fn(PNETWORK_CONNECTIVITY_HINT_CHANGE_CALLBACK, *const c_void, bool, *mut HANDLE) -> u32;
+            let module = LoadLibraryExA(c"iphlpapi.dll".as_ptr().cast(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if let Some(symbol) = GetProcAddress(module, c"GetNetworkConnectivityHint".as_ptr().cast()) {
+                let read = std::mem::transmute::<_, GetHint>(symbol);
+                if read(&mut now) == NO_ERROR {
+                    LEVEL.store(now.ConnectivityLevel, Ordering::Release);
+                }
+            }
+            GetProcAddress(module, c"NotifyNetworkConnectivityHintChange".as_ptr().cast()).is_some_and(|symbol| {
+                let subscribe = std::mem::transmute::<_, SubscribeHint>(symbol);
+                subscribe(Some(reach_changed), std::ptr::null(), false, &mut handle) == NO_ERROR
+            })
+        };
+        let net = modern_network
             // SAFETY: `interface_changed` is a plain `extern "system"` callback that only rings `BELL`; `&mut handle` is a valid out-pointer kept for the process's life.
             || unsafe { NotifyIpInterfaceChange(AF_UNSPEC, Some(interface_changed), std::ptr::null(), false, &mut handle) } == NO_ERROR;
-        let params: &'static mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(power_changed), Context: std::ptr::null_mut() }));
-        let mut registration: *mut c_void = std::ptr::null_mut();
-        // SAFETY: with DEVICE_NOTIFY_CALLBACK the recipient is the parameters, which live forever.
-        let woke = unsafe { PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, std::ptr::from_mut(params).cast(), &mut registration) } == NO_ERROR;
+        // Win7 没有此电源通知导出，仍保留网络变化通知。
+        let woke = unsafe {
+            type PowerSubscribe = unsafe extern "system" fn(u32, HANDLE, *mut *mut c_void) -> u32;
+            let module = LoadLibraryExA(c"powrprof.dll".as_ptr().cast(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            GetProcAddress(module, c"PowerRegisterSuspendResumeNotification".as_ptr().cast()).is_some_and(|symbol| {
+                let subscribe = std::mem::transmute::<_, PowerSubscribe>(symbol);
+                let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(power_changed), Context: std::ptr::null_mut() }));
+                let mut registration: *mut c_void = std::ptr::null_mut();
+                subscribe(DEVICE_NOTIFY_CALLBACK, std::ptr::from_mut(params).cast(), &mut registration) == NO_ERROR
+            })
+        };
         net || woke
     });
     if !started {

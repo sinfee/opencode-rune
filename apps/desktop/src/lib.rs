@@ -175,6 +175,19 @@ fn fonts() -> &'static [&'static [u8]] {
 }
 #[cfg(not(bundle_assets))]
 fn fonts() -> &'static [&'static [u8]] {
+    #[cfg(windows)]
+    if harness_log::legacy_windows() {
+        static WITH_CJK: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
+        return WITH_CJK.get_or_init(|| {
+            let mut fonts = FONTS.to_vec();
+            if let Ok(path) = std::env::current_exe()
+                && let Ok(bytes) = std::fs::read(path.with_file_name("NotoSansCJKsc-Regular.otf"))
+            {
+                fonts.push(Box::leak(bytes.into_boxed_slice()));
+            }
+            fonts
+        });
+    }
     FONTS
 }
 /// In a browser, only the fonts the default appearance draws in: the page fetches OpenMono's italic
@@ -222,9 +235,19 @@ pub(crate) fn spec(init: fn() -> App) -> AppSpec<App> {
 /// Metal backend (`RUNE_GPU_BACKEND=wgpu` draws with wgpu again, no rebuild).
 pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
     let app = rune::App::new(spec);
+    #[cfg(windows)]
+    let app = if harness_log::legacy_windows() {
+        app.cpu_first(rune::CpuFirst::Only)
+    } else {
+        app
+    };
     // Office pages draw their Vello scenes into effect slots, and the new-session Easter egg its
     // pins and lodger; a window without one draws as Rune's default frame does.
     let app = app.compositor(compositor::AppCompositor::default());
+    #[cfg(windows)]
+    let resize_sync = if harness_log::legacy_windows() { rune::ResizeSync::Off } else { rune::ResizeSync::On };
+    #[cfg(not(windows))]
+    let resize_sync = rune::ResizeSync::On;
     menubar::install(
         app
             .gpu_backend(rune::GpuBackend::Metal)
@@ -233,7 +256,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             // the border instead of exposing a black gap (`RUNE_RESIZE_SYNC=0` stays an
             // unconditional runtime kill switch; ignored on macOS, Linux, web, headless, overlays,
             // and non-eligible Windows adapters).
-            .resize_sync(rune::ResizeSync::On)
+            .resize_sync(resize_sync)
             .playground(stories::playground())
             .on_ime(|s, ime, _| s.panels_ime(ime))
             .on_open_url(deep_links::open)

@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OPENCODE_RUNE_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=OPENCODE_RUNE_WINDOW_TITLE");
     println!("cargo:rerun-if-env-changed=OPENCODE_RUNE_VERSION");
+    println!("cargo:rerun-if-env-changed=OPENCODE_RUNE_BACKEND_VERSION");
     println!("cargo:rerun-if-env-changed=OPENCODE_RUNE_BUNDLE_ID");
     println!("cargo:rerun-if-env-changed=OPENCODE_RUNE_URL_SCHEME");
     #[allow(clippy::disallowed_methods)]

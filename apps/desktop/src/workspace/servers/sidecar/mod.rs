@@ -314,6 +314,9 @@ fn registration_file(reuse: bool, isolated: bool) -> Option<PathBuf> {
         return service::fallback_file();
     }
     let state = if isolated { crate::dirs::data()? } else { service::state_dir()? };
+    if crate::updater::build_channel() == "win7-compact" {
+        return Some(state.join("opencode").join("service-win7.json"));
+    }
     let local = std::env::var_os("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|v| v == "local");
     let name = if local { "service-local.json" } else { "service.json" };
     Some(state.join("opencode").join(name))
@@ -335,7 +338,10 @@ fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, 
     let mut command = resolved.command.clone();
     command.push("serve".into());
     command.push("--service".into());
-    if isolated {
+    if crate::updater::build_channel() == "win7-compact" {
+        // 独立服务由系统分配回环端口，可与旧版桌面同时运行。
+        command.extend(["--hostname".into(), "127.0.0.1".into(), "--port".into(), "0".into()]);
+    } else if isolated {
         // 0x0c0c = 3084 (background-service.ts:67): fixed port prevents two isolated servers
         // from booting against the same database.
         command.push("--hostname".into());

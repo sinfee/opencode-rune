@@ -340,6 +340,9 @@ pub fn start_decision() -> policy::Decision {
 }
 
 fn decide_now(rooted: bool, harness_writes: bool) -> policy::Decision {
+    if build_channel() == "win7-compact" {
+        return policy::Decision::DistributionDisabled;
+    }
     policy::decide(policy::StartInputs { headless: rune::is_headless(), rooted, harness_writes, opt_in: feed::harness_opt_in() })
 }
 

@@ -109,6 +109,9 @@ pub(super) fn fallback_file() -> Option<PathBuf> {
 }
 
 pub(super) fn state_dir() -> Option<PathBuf> {
+    if crate::updater::build_channel() == "win7-compact" {
+        return crate::dirs::data().map(|dir| dir.join("backend-state"));
+    }
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg));
     }

@@ -80,7 +80,62 @@ pub fn record(kind: &str, fields: &[(&str, &str)]) -> bool {
 /// recording is on. Every external link in the app goes through here, so none can skip the record.
 #[allow(clippy::disallowed_methods)]
 pub fn open_url(tx: &mut rune::Tx, url: &str) -> bool {
-    record("openExternal", &[("url", url)]) || tx.open_url(url).is_ok()
+    if record("openExternal", &[("url", url)]) {
+        return true;
+    }
+    #[cfg(windows)]
+    if legacy_windows() && url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) {
+        return open_bundled_browser(url);
+    }
+    tx.open_url(url).is_ok()
+}
+
+/// 定制版在 Windows 10 1809 以前启用兼容路径。
+#[cfg(windows)]
+pub fn legacy_windows() -> bool {
+    use std::sync::OnceLock;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mut u32, build: *mut u32);
+    }
+
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        if option_env!("OPENCODE_RUNE_BUILD_CHANNEL") != Some("win7-compact") {
+            return false;
+        }
+        let (mut major, mut minor, mut build) = (0, 0, 0);
+        // 三个参数均指向可写的 ULONG，高四位为系统构建类型。
+        unsafe { RtlGetNtVersionNumbers(&mut major, &mut minor, &mut build) };
+        (major, minor, build & 0x0fff_ffff) < (10, 0, 17763)
+    })
+}
+
+#[cfg(windows)]
+fn open_bundled_browser(url: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(root) = exe.parent() else { return false };
+    let runtime = root.join("resources").join("win7");
+    Command::new(runtime.join("node").join("node.exe"))
+        .arg(runtime.join("browser").join("launch.cjs"))
+        .arg(url)
+        .env("NODE_SKIP_PLATFORM_CHECK", "1")
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .env_remove("ELECTRON_RUN_AS_NODE")
+        .env_remove("WIN7_BROWSER_EXECUTABLE")
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 /// Shows `path` in the file manager, or records it instead when recording is on. Every reveal in the

@@ -433,14 +433,20 @@ pub fn finish(windows: usize) {
 #[allow(unsafe_code)]
 fn process_clock() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let (mut created, mut exited, mut kernel, mut user, mut now) = (zero(), zero(), zero(), zero(), zero());
     // SAFETY: the pseudo-handle of this process and five FILETIMEs this frame owns.
     unsafe {
         GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user);
-        GetSystemTimePreciseAsFileTime(&mut now);
+        // Win7 只有常规精度的 FILETIME 接口。
+        let precise = GetProcAddress(GetModuleHandleA(c"kernel32.dll".as_ptr().cast()), c"GetSystemTimePreciseAsFileTime".as_ptr().cast());
+        let read_time = precise.map_or(GetSystemTimeAsFileTime as unsafe extern "system" fn(*mut FILETIME), |symbol| {
+            std::mem::transmute::<_, unsafe extern "system" fn(*mut FILETIME)>(symbol)
+        });
+        read_time(&mut now);
     }
     let value = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     (value(created), value(now))
@@ -587,14 +593,18 @@ fn page_faults() -> u32 {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn threads() -> Vec<(u32, String)> {
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
-    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     let pid = std::process::id();
     let mut out = Vec::new();
     // SAFETY: a thread snapshot walked with a THREADENTRY32 this frame owns; each thread handle and
     // description is released after it's read.
     unsafe {
+        type ThreadDescription = unsafe extern "system" fn(HANDLE, *mut windows_sys::core::PWSTR) -> i32;
+        let describe = GetProcAddress(GetModuleHandleA(c"kernel32.dll".as_ptr().cast()), c"GetThreadDescription".as_ptr().cast())
+            .map(|symbol| std::mem::transmute::<_, ThreadDescription>(symbol));
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap.is_null() || snap as isize == -1 {
             return out;
@@ -604,11 +614,13 @@ fn threads() -> Vec<(u32, String)> {
         let mut more = Thread32First(snap, &mut e) != 0;
         while more {
             if e.th32OwnerProcessID == pid {
-                let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, e.th32ThreadID);
                 let mut name = String::new();
-                if !h.is_null() {
+                if let Some(describe) = describe
+                    && let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, e.th32ThreadID)
+                    && !h.is_null()
+                {
                     let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
-                    if GetThreadDescription(h, &mut text) >= 0 && !text.is_null() {
+                    if describe(h, &mut text) >= 0 && !text.is_null() {
                         let len = (0..).take_while(|&i| *text.add(i) != 0).count();
                         name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
                         windows_sys::Win32::Foundation::LocalFree(text.cast());

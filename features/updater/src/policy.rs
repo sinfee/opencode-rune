@@ -23,6 +23,8 @@ pub struct StartInputs {
 /// Why the self-updater is enabled or suppressed for this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
+    /// 定制发行版关闭应用内更新。
+    DistributionDisabled,
     /// Normal user run (neither headless nor rooted): updater runs unchanged.
     Normal,
     /// Headless run (`rune::is_headless()`): updater never starts, even if an opt-in env var is

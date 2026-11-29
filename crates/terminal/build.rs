@@ -526,6 +526,7 @@ fn zig_target(target: &str) -> Result<&'static str, String> {
         "aarch64-unknown-linux-gnu" => Ok("aarch64-linux-gnu"),
         "aarch64-unknown-linux-musl" => Ok("aarch64-linux-musl"),
         "x86_64-pc-windows-msvc" => Ok("x86_64-windows-msvc"),
+        "x86_64-win7-windows-msvc" => Ok("x86_64-windows.win7-msvc"),
         "aarch64-pc-windows-msvc" => Ok("aarch64-windows-msvc"),
         // The browser build: the engine as wasm objects, linked into the page's module.
         "wasm32-unknown-unknown" => Ok("wasm32-freestanding"),
