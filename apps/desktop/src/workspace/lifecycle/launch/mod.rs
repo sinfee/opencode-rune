@@ -670,6 +670,11 @@ fn engine_fetch(s: &mut App) {
     }
     s.launch.engine_fetch = EngineFetch::Asked;
     crate::surfaces::browser::cookie_import::sweep_left_copies();
+    #[cfg(windows)]
+    if harness_log::legacy_windows() {
+        // 旧版 Windows 的外部网页由随包 Chromium 打开。
+        return;
+    }
     if !s.use_mock_browser() && s.plugins.plugin_available(crate::surfaces::browser::PLUGIN) {
         s.workspace_panes.browser.host.fetch_in_background();
     }
