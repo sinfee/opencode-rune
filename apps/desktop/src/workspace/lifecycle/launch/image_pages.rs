@@ -39,7 +39,9 @@
 
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use windows_sys::Win32::System::Memory::WIN32_MEMORY_RANGE_ENTRY;
 use windows_sys::Win32::System::ProcessStatus::{PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
@@ -306,6 +308,13 @@ fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> bool {
 /// Asks Windows to bring `runs` into memory, from this thread and `threads - 1` more, each with
 /// a share of the runs that lie next to each other in the file.
 fn prefetch(image: &Image, runs: &[(u32, u32)], threads: usize) {
+    // Win7 缺少此优化接口，按正常的按需分页方式启动。
+    let prefetch = unsafe {
+        type Prefetch = unsafe extern "system" fn(HANDLE, usize, *mut WIN32_MEMORY_RANGE_ENTRY, u32) -> i32;
+        GetProcAddress(GetModuleHandleA(c"kernel32.dll".as_ptr().cast()), c"PrefetchVirtualMemory".as_ptr().cast())
+            .map(|symbol| std::mem::transmute::<_, Prefetch>(symbol))
+    };
+    let Some(prefetch) = prefetch else { return };
     let gap = if threads > 1 { ASK_JOIN_MANY } else { ASK_JOIN_ONE };
     // As (address, bytes): a range entry holds a pointer, which no thread may be handed.
     let ranges: Vec<(usize, usize)> = join(runs.to_vec(), gap)
@@ -321,7 +330,7 @@ fn prefetch(image: &Image, runs: &[(u32, u32)], threads: usize) {
         // SAFETY: every range lies inside this process's own image (checked against its size above),
         // and the array outlives the call. A failure (an OS without the call's support for images)
         // leaves the launch as it was.
-        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_mut_ptr(), 0) };
+        unsafe { prefetch(GetCurrentProcess(), entries.len(), entries.as_mut_ptr(), 0) };
     };
     std::thread::scope(|scope| {
         let mut parts = ranges.chunks(ranges.len().div_ceil(threads.max(1)));

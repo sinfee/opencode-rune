@@ -94,6 +94,7 @@ pub fn open_url(tx: &mut rune::Tx, url: &str) -> bool {
 
 /// 定制版在 Windows 10 1809 以前启用兼容路径。
 #[cfg(windows)]
+#[allow(unsafe_code)]
 pub fn legacy_windows() -> bool {
     use std::sync::OnceLock;
 
