@@ -24,24 +24,44 @@ static SHELL_ENV: OnceLock<Option<BTreeMap<String, String>>> = OnceLock::new();
 /// (`packages/desktop/src/main/lifecycle/environment.ts:49-60,136-147`).
 pub(super) fn service_env(isolated: bool) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = std::env::vars().collect();
-
     #[cfg(unix)]
     if let Some(shell_env) = SHELL_ENV.get_or_init(load_unix_shell_env) {
-        // Official deletes an inherited XDG_STATE_HOME when the user's shell didn't set one
-        // (`environment.ts:53`), unless this run explicitly rooted dirs via RUNE_DIRS_ROOT.
-        if !shell_env.contains_key("XDG_STATE_HOME") && !crate::dirs::rooted() {
-            env.remove("XDG_STATE_HOME");
-        }
-        for (k, v) in shell_env {
-            env.insert(k.clone(), v.clone());
-        }
+        apply_unix_shell_env(&mut env, shell_env);
     }
+    apply_service_overrides(&mut env, isolated);
+    env
+}
 
+/// Same as [`service_env`], but on Unix only merges the login-shell environment if it has already
+/// been probed so quitting the app never blocks on a shell subprocess.
+pub(super) fn cached_service_env(isolated: bool) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    #[cfg(unix)]
+    if let Some(Some(shell_env)) = SHELL_ENV.get() {
+        apply_unix_shell_env(&mut env, shell_env);
+    }
+    apply_service_overrides(&mut env, isolated);
+    env
+}
+
+#[cfg(unix)]
+fn apply_unix_shell_env(env: &mut BTreeMap<String, String>, shell_env: &BTreeMap<String, String>) {
+    // Official deletes an inherited XDG_STATE_HOME when the user's shell didn't set one
+    // (`environment.ts:53`), unless this run explicitly rooted dirs via RUNE_DIRS_ROOT.
+    if !shell_env.contains_key("XDG_STATE_HOME") && !crate::dirs::rooted() {
+        env.remove("XDG_STATE_HOME");
+    }
+    for (k, v) in shell_env {
+        env.insert(k.clone(), v.clone());
+    }
+}
+
+fn apply_service_overrides(env: &mut BTreeMap<String, String>, isolated: bool) {
     env.insert("OPENCODE_EXPERIMENTAL_ICON_DISCOVERY".into(), "true".into());
     env.insert("OPENCODE_EXPERIMENTAL_FILEWATCHER".into(), "true".into());
     env.insert("OPENCODE_CLIENT".into(), "desktop".into());
 
-    if crate::updater::build_channel() == "win7-compact" && let Some(state) = super::service::state_dir() {
+    if crate::updater::build_channel() == "win7-compact" && let Some(state) = super::service::win7_state_dir() {
         // 与桌面探测同一服务登记目录，避免接管 V2 桌面已经启动的后台进程。
         env.insert("XDG_STATE_HOME".into(), state.to_string_lossy().into_owned());
         env.insert("OPENCODE_WIN7".into(), "1".into());
@@ -57,8 +77,7 @@ pub(super) fn service_env(isolated: bool) -> BTreeMap<String, String> {
         env.insert("XDG_STATE_HOME".into(), data.to_string_lossy().into_owned());
     }
 
-    apply_loopback_no_proxy(&mut env);
-    env
+    apply_loopback_no_proxy(env);
 }
 
 /// Full user environment merged with the cached Unix login-shell environment, for plugin child

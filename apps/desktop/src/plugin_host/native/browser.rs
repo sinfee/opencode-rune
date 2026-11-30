@@ -433,10 +433,14 @@ fn tab_methods(lua: &Lua) -> mlua::Result<Table> {
         lua.create_function(|lua, this: Table| {
             read_tab(lua, &this, "BrowserTab:Refusal", |app, id| {
                 // The engine and the address check know no workspace roots (files open as previews),
-                // so a session that offers its workspace gets the workspace wording here.
+                // so translate refusal codes to match what this session's folder actually allows.
                 Ok(app.workspace_panes.browser.host.tab(id).and_then(|t| t.refusal.clone()).map(|code| {
-                    if code == "browser.address.web" && app.browser_offers_workspace(app.browser_tab_session(id)) {
+                    let sid = app.browser_tab_session(id);
+                    let offers = app.browser_offers_workspace(sid);
+                    if code == "browser.address.web" && offers {
                         "browser.address.workspace".to_owned()
+                    } else if code == "browser.address.workspace" && !offers {
+                        app.broad_workspace_refusal(sid).map_or("browser.address.web", browser_pane::policy::Refusal::code).to_owned()
                     } else {
                         code
                     }
@@ -696,6 +700,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         let answer = match app.workspace_panes.browser.host.take_cdp_response(request) {
             Some(Ok(v)) => map([("result", json_to_data(&v))]),
             Some(Err(e)) => map([("error", Data::String(e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string())))]),
+            None if !app.workspace_panes.browser.host.has_live_sidecar() => map([("error", Data::String(not_running(&app.workspace_panes.browser.host.status())))]),
             None if app.workspace_panes.browser.devtools.get(&request).is_some_and(|p| p.deadline <= now) => map([("error", Data::String("Browser command timed out".into()))]),
             None => continue,
         };

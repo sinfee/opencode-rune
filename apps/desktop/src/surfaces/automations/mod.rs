@@ -59,6 +59,9 @@ pub struct State {
     pub mutate: MutatePhase,
     pub delete_modal: DeleteModal,
     pub results: Arc<Mutex<Vec<BgResult>>>,
+    /// Armed refresh timer for background/open polling (interior mutability avoids dirtying the
+    /// tracked slot on idle polls).
+    pub wake: std::cell::Cell<source::PollWake>,
 }
 
 impl Default for State {
@@ -73,23 +76,12 @@ impl Default for State {
             mutate: MutatePhase::Idle,
             delete_modal: DeleteModal::Closed,
             results: Arc::new(Mutex::new(Vec::new())),
+            wake: std::cell::Cell::new(source::PollWake::Idle),
         }
     }
 }
 
 pub(crate) static AUTOMATIONS: Slot<State> = Slot::new();
-
-/// Active automation count shown on the sidebar Automations action (source.ts:active).
-pub fn active_count(s: &App) -> usize {
-    s.kernel
-        .slots
-        .get(&AUTOMATIONS)
-        .servers
-        .values()
-        .flat_map(|srv| srv.rows.iter())
-        .filter(|r| r.status == opencode_kit::model::AutomationStatus::Active)
-        .count()
-}
 
 /// Navigates to /automations or back to the prior tab / Home when already there
 /// (shell/tabs/tabs.tsx:872-892).
