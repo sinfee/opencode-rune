@@ -169,12 +169,12 @@ const FONT_FILES: &[&str] = &[
     "CommitMono-700-Italic.otf",
 ];
 #[cfg(bundle_assets)]
-fn fonts() -> &'static [&'static [u8]] {
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
     static MAPPED: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
     MAPPED.get_or_init(|| FONT_FILES.iter().filter_map(|file| crate::bundle::map(&format!("fonts/{file}"))).collect())
 }
 #[cfg(not(bundle_assets))]
-fn fonts() -> &'static [&'static [u8]] {
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
     #[cfg(windows)]
     if harness_log::legacy_windows() {
         static WITH_CJK: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
@@ -234,7 +234,7 @@ pub(crate) fn spec(init: fn() -> App) -> AppSpec<App> {
 /// The app as it runs: its history, its storybook (⌘⇧D), its window chrome, and Rune's native
 /// Metal backend (`RUNE_GPU_BACKEND=wgpu` draws with wgpu again, no rebuild).
 pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
-    let app = rune::App::new(spec);
+    let app = rune::App::new(spec).color_scheme(appearance::launch_color_scheme());
     #[cfg(windows)]
     let app = if harness_log::legacy_windows() {
         app.cpu_first(rune::CpuFirst::Only)
@@ -300,11 +300,15 @@ thread_local! {
 /// idle one can't hold it.
 #[cfg(not(target_arch = "wasm32"))]
 fn quit_last() {
+    // Run plugin `App.BeforeQuit` / `ctx.Disposing("quit")`, flush detached spawns, and clean temp dirs.
+    plugin_host::finish_app_quit();
     // Release waiters on local server startup and stop the local daemon when the user turned
     // off "Keep running in the background" (`opencode#66499`).
     servers::sidecar::shutdown_on_quit(background_notice::should_stop_service_on_quit());
     // First, so its threads have left their writes by the time the process ends.
     browser_pane::installer::quit();
+    #[cfg(feature = "office")]
+    office::quit();
     rune::marks::mark("browser.engine.stopped");
     // Landed and closed: the file's lock goes before the update helper takes over.
     storage::close();
@@ -428,10 +432,12 @@ pub fn run_native() {
             .map(std::path::PathBuf::from)
             .as_deref(),
     );
-    // Where the browser engine lives follows this app's data root (no I/O until a page opens).
-    #[cfg(any(target_os = "macos", windows))]
+    // Where the browser and office engines live follows this app's data root (no I/O until opened).
     if let Some(engine) = dirs::engine() {
-        browser_pane::installer::set_home(engine);
+        #[cfg(any(target_os = "macos", windows))]
+        browser_pane::installer::set_home(engine.clone());
+        #[cfg(feature = "office")]
+        office::engine::set_home(engine);
     }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
@@ -492,12 +498,17 @@ pub fn run_native() {
             motion_log.frame(rt);
         })
         .on_close(|s, _| {
+            plugin_host::on_app_before_quit(Some(s));
+            plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
+            plugin_host::aux_windows::close_all(s);
+            plugin_host::native::embeds::close_all(s);
             let scheduler = s.kernel.scheduler.clone();
             scheduler.run_close(s);
             s.save_on_close();
         })
         .on_rest(App::rest);
     app.run();
+    plugin_host::finish_app_quit();
     storage::close();
     diagnostics.shutdown();
     // A headless run's marks too (`--launch-trace`): the harness's realtime probes, such as the
