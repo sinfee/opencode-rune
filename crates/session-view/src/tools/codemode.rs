@@ -22,7 +22,7 @@ use crate::focus::FocusExt;
 use crate::palette::Pal;
 use crate::style::{HOVER_FADE, INSTANT, TOOL_CODE, UI, arrow, readable};
 use crate::turns::codemode::{
-    CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, collapse_execute_calls, repeat_count_of, script_runtime_error, split_tool_namespace,
+    CODEMODE_LLM_TOOL, CODEMODE_SEARCH_TOOL, normalized_tool_name, repeat_count_of, script_runtime_error, split_tool_namespace,
 };
 
 const CHIP_FONT: TextStyle = TextStyle::new(12.0, 440.0).mono().lh(16.0);
@@ -59,8 +59,10 @@ pub fn namespace_chip(p: &Pal, name: &str) -> El {
         .center_y()
         .radius(5.0)
         .fill(p.layer2)
-        // Multiply existing border alpha by 0.7 (`color-mix(in srgb, border-base 70%, transparent)`).
+        // Multiply existing border alpha by 0.7 (`color-mix(in srgb, border-base 70%, transparent)`),
+        // and lay out the 1 pt border outside the 5 pt horizontal padding (`timeline-next.css:713-726`).
         .border(1.0, p.border.alpha(p.border.a * 0.7))
+        .border_layout()
         .child(text(name.to_owned()).font(CHIP_FONT).color(p.text))
 }
 
@@ -92,25 +94,26 @@ fn script_summary(metadata: &Value, status: &ToolStatus) -> Option<String> {
     {
         return Some(opencode_i18n::t!("ui.timeline.script.backgrounded").to_owned());
     }
-    let total = metadata["toolCalls"].as_array().map_or(0, Vec::len);
+    let raw = metadata["toolCalls"].as_array()?;
+    let total = raw.len();
     if total == 0 {
         return None;
     }
-    let collapsed = collapse_execute_calls(metadata);
-    if collapsed.is_empty() {
-        return Some(opencode_i18n::plural!("ui.tool.execute.calls", total));
-    }
-    let (mut reads, mut searches, mut commands, mut model_calls, mut subagents, mut edits) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut valid, mut reads, mut searches, mut commands, mut model_calls, mut subagents, mut edits) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut namespaces: Vec<String> = Vec::new();
-    for call in &collapsed {
-        let n = call.count as usize;
-        match call.tool.as_str() {
-            "read" => reads += n,
-            "glob" | "grep" | "list" | CODEMODE_SEARCH_TOOL => searches += n,
-            "shell" => commands += n,
-            CODEMODE_LLM_TOOL => model_calls += n,
-            "subagent" => subagents += n,
-            "edit" | "write" | "patch" => edits += n,
+    for item in raw {
+        let Some((tool, _)) = normalized_tool_name(item) else {
+            continue;
+        };
+        valid += 1;
+        match tool.as_ref() {
+            "read" => reads += 1,
+            "glob" | "grep" | "list" | CODEMODE_SEARCH_TOOL => searches += 1,
+            "shell" => commands += 1,
+            CODEMODE_LLM_TOOL => model_calls += 1,
+            "subagent" => subagents += 1,
+            "edit" | "write" | "patch" => edits += 1,
             other => {
                 if let Some((ns, _)) = split_tool_namespace(other)
                     && !namespaces.iter().any(|seen| seen == ns)
@@ -119,6 +122,9 @@ fn script_summary(metadata: &Value, status: &ToolStatus) -> Option<String> {
                 }
             }
         }
+    }
+    if valid == 0 {
+        return Some(opencode_i18n::plural!("ui.tool.execute.calls", total));
     }
     let mut parts: Vec<String> = Vec::new();
     if reads > 0 {
@@ -264,7 +270,7 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     };
     let mut words = row().key("words").gap(6.0).center_y().shrink().min_w(0.0).child(title);
     if split_tool_namespace(c.name).is_some() {
-        words = words.child(namespace_chip(p, c.name));
+        words = words.child(crate::style::align_baseline(namespace_chip(p, c.name), UI, CHIP_FONT));
     }
     if !entries.is_empty() && !(expandable && d.open()) {
         // Build the entire `(k1: v1, k2: v2, ...)` preview as one styled text run so earlier
@@ -295,7 +301,7 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
         let close_at = buf.len();
         buf.push(')');
         spans.push(rune::Span::new(close_at, buf.len()).color(p.faint));
-        words = words.child(
+        words = words.child(crate::style::align_baseline(
             readable(
                 p,
                 text(buf)
@@ -308,7 +314,9 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
             )
             .shrink()
             .min_w(0.0),
-        );
+            UI,
+            CHIP_FONT,
+        ));
     }
     if let Some(badge) = repeat_badge(p, repeat) {
         words = words.child(badge);
@@ -347,6 +355,7 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
             .role("button")
             .label(copy_label)
             .help(copy_label)
+            .help_above()
             .help_open(done)
             .size(24.0, 24.0)
             .center()
@@ -432,12 +441,15 @@ pub fn mcp_tool<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
             .py(8.0)
             .radius(6.0)
             .fill(p.layer1)
-            .border(0.5, p.border)
+            .border(crate::scroller::border_width(0.5), p.border)
+            .border_layout()
             .hover_group()
             .hover_motion(INSTANT, INSTANT)
             .child(grid)
             .child(el().key("copy").pin(None, Some(4.0), Some(4.0), None).child(copy_btn.group_opacity(0.0, 1.0)));
-        body(card, false, 4.0)
+        // Open nested content starts the small gap below the trigger's 16 pt line (16 - 6 = 10 pt,
+        // `timeline-next.css:479-484`, matching `tools/console.rs:62`).
+        body(card, false, crate::timeline::rhythm::S - 6.0)
     })
 }
 

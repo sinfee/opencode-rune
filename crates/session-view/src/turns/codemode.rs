@@ -5,6 +5,8 @@
 //! and surfacing uncaught script runtime errors as a script error card), and keeps 0-call,
 //! streaming, or >10-call scripts as a single `Script` row.
 
+use std::borrow::Cow;
+
 use opencode_kit::model::{Attachment, ToolStatus};
 use serde_json::{Map, Value, json};
 
@@ -52,21 +54,56 @@ pub fn repeat_count_of(metadata: &Value) -> Option<u64> {
     metadata["repeatCount"].as_u64().filter(|&n| n > 1)
 }
 
+/// Returns the normalized timeline tool name and status of one raw `metadata.toolCalls` entry
+/// without cloning its input JSON.
+pub fn normalized_tool_name(raw: &Value) -> Option<(Cow<'_, str>, ToolStatus)> {
+    let obj = raw.as_object()?;
+    let tool = obj.get("tool")?.as_str()?;
+    let status = match obj.get("status")?.as_str()? {
+        "running" => ToolStatus::Running,
+        "completed" => ToolStatus::Completed,
+        "error" => ToolStatus::Error,
+        _ => return None,
+    };
+    let name = match tool {
+        "Bun" => match obj.get("input").and_then(|v| v.as_object()).and_then(|m| m.get("method")).and_then(Value::as_str) {
+            Some("file") => Cow::Borrowed("read"),
+            Some("write") => Cow::Borrowed("write"),
+            Some("Glob" | "glob") => Cow::Borrowed("glob"),
+            Some(m) => Cow::Owned(format!("Bun.{m}")),
+            None => Cow::Borrowed("Bun"),
+        },
+        "fetch" => Cow::Borrowed("webfetch"),
+        "search" => Cow::Borrowed(CODEMODE_SEARCH_TOOL),
+        "agent" => Cow::Borrowed("subagent"),
+        "llm" => Cow::Borrowed(CODEMODE_LLM_TOOL),
+        other => Cow::Borrowed(rules::current_name(other)),
+    };
+    Some((name, status))
+}
+
 /// Step 1: normalize inner calls and collapse consecutive identical calls into a single entry with
 /// `count` (`collapseExecuteCallsFromMetadata`).
 pub fn collapse_execute_calls(metadata: &Value) -> Vec<CollapsedCall> {
+    collapse_execute_calls_capped(metadata, None).unwrap_or_default()
+}
+
+/// Like [`collapse_execute_calls`], stopping early and returning `None` once more than
+/// `max_distinct` distinct collapsed calls are seen so `> FLATTEN_THRESHOLD` fan-out scripts
+/// never normalize or clone thousands of inner calls that will not flatten.
+fn collapse_execute_calls_capped(metadata: &Value, max_distinct: Option<usize>) -> Option<Vec<CollapsedCall>> {
     let Some(raw) = metadata["toolCalls"].as_array() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
-    let mut result: Vec<CollapsedCall> = Vec::new();
-    let mut prev_key = String::new();
+    let mut result: Vec<CollapsedCall> = Vec::with_capacity(max_distinct.map_or(raw.len().min(16), |m| m.min(raw.len())));
     for item in raw {
-        let Some((tool, status, input)) = normalize_execute_call(item) else {
+        let Some((tool, status)) = normalized_tool_name(item) else {
             continue;
         };
-        let key = format!("{tool}:{}", stable_json(&input));
+        let raw_input = item.get("input").filter(|v| v.is_object());
         if let Some(prev) = result.last_mut()
-            && key == prev_key
+            && prev.tool == tool.as_ref()
+            && input_matches_normalized(item, raw_input, &prev.input)
         {
             prev.count += 1;
             prev.status = if prev.status == ToolStatus::Running || status == ToolStatus::Running {
@@ -76,10 +113,13 @@ pub fn collapse_execute_calls(metadata: &Value) -> Vec<CollapsedCall> {
             };
             continue;
         }
-        prev_key = key;
-        result.push(CollapsedCall { tool, status, input, count: 1 });
+        if max_distinct.is_some_and(|cap| result.len() >= cap) {
+            return None;
+        }
+        let input = normalize_execute_input(item, raw_input);
+        result.push(CollapsedCall { tool: tool.into_owned(), status, input, count: 1 });
     }
-    result
+    Some(result)
 }
 
 /// Step 2: decide whether an `execute` tool part flattens (1..=K collapsed calls) or stays a
@@ -89,15 +129,20 @@ pub fn should_flatten(status: &ToolStatus, collapsed: &[CollapsedCall]) -> bool 
 }
 
 /// Flattens an `execute` part into synthetic timeline tool parts when 1..=K collapsed calls are
-/// present (`flattenExecuteParts`). Returns `None` when the script stays unflattened.
+/// present (`flattenExecuteParts`, `opencode#67434`). With `execute_block` (`full_codemode`),
+/// every script stays one flat Execute block, so nothing flattens.
 pub fn flatten_execute_parts(
     parent_id: &str,
     status: &ToolStatus,
     metadata: &Value,
     files: &[Attachment],
     script_diffs: bool,
+    execute_block: bool,
 ) -> Option<Vec<SyntheticTool>> {
-    let collapsed = collapse_execute_calls(metadata);
+    if execute_block || *status == ToolStatus::Pending {
+        return None;
+    }
+    let collapsed = collapse_execute_calls_capped(metadata, Some(FLATTEN_THRESHOLD))?;
     if !should_flatten(status, &collapsed) {
         return None;
     }
@@ -152,30 +197,27 @@ pub fn flatten_execute_parts(
 }
 
 /// Resolves a flattened synthetic call (`call_index`) or script error (`None`) from parent
-/// `execute` part data (`resolveExecutePart`), falling back to `script_diffs = false` when a call
-/// was deduplicated against `metadata.files`.
+/// `execute` part data (`resolveExecutePart`, `opencode#67434`). Scripts flatten only without
+/// `full_codemode`, where no call is deduplicated against `metadata.files`.
 pub fn resolve_execute_part(
     parent_id: &str,
     status: &ToolStatus,
     metadata: &Value,
     files: &[Attachment],
     call_index: Option<u32>,
-    script_diffs: bool,
+    _script_diffs: bool,
 ) -> Option<SyntheticTool> {
     let target_id = match call_index {
         Some(idx) => format!("{parent_id}:call:{idx}"),
         None => format!("{parent_id}:error"),
     };
-    let find_in = |diffs: bool| {
-        flatten_execute_parts(parent_id, status, metadata, files, diffs)?
-            .into_iter()
-            .find(|p| p.id == target_id)
-    };
-    find_in(script_diffs).or_else(|| if script_diffs { find_in(false) } else { None })
+    flatten_execute_parts(parent_id, status, metadata, files, false, false)?
+        .into_iter()
+        .find(|p| p.id == target_id)
 }
 
 /// Compact structural signature for an `execute` part's flattening state
-/// (`executeFlattenedSignature`, `packages/session-ui/src/timeline-next/codemode.ts:173-179`):
+/// (`executeFlattenedSignature`, `packages/session-ui/src/timeline-next/codemode.ts:203-211`):
 /// changes only when the projected row structure changes (new distinct call or status flip),
 /// never when a polling loop increments `×N` or a `> K` fan-out loop adds more calls.
 pub fn execute_flattened_signature(
@@ -184,8 +226,9 @@ pub fn execute_flattened_signature(
     metadata: &Value,
     files: &[Attachment],
     script_diffs: bool,
+    execute_block: bool,
 ) -> String {
-    let Some(parts) = flatten_execute_parts(parent_id, status, metadata, files, script_diffs) else {
+    let Some(parts) = flatten_execute_parts(parent_id, status, metadata, files, script_diffs, execute_block) else {
         return "script".into();
     };
     let mut sig = String::from("flat:");
@@ -250,53 +293,80 @@ fn synthetic_tool(parent_id: &str, part_id: String, call: &CollapsedCall, call_e
     }
 }
 
-fn normalize_execute_call(raw: &Value) -> Option<(String, ToolStatus, Value)> {
-    let obj = raw.as_object()?;
-    let tool = obj.get("tool")?.as_str()?;
-    let status = match obj.get("status")?.as_str()? {
-        "running" => ToolStatus::Running,
-        "completed" => ToolStatus::Completed,
-        "error" => ToolStatus::Error,
-        _ => return None,
+/// Structural equality between a raw `toolCalls` entry's normalized input and an already
+/// normalized `prev_input` (`serde_json::Map::eq` compares keys independent of insertion order,
+/// avoiding `stable_json` string allocations and `Value` clones on repeated calls).
+fn input_matches_normalized(raw: &Value, raw_input: Option<&Value>, prev_input: &Value) -> bool {
+    let tool = raw["tool"].as_str().unwrap_or("");
+    let Some(prev_obj) = prev_input.as_object() else {
+        return false;
     };
-    let input = obj.get("input").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+    let empty = Map::new();
+    let in_obj = raw_input.and_then(Value::as_object).unwrap_or(&empty);
+    match tool {
+        "Bun" => match in_obj.get("method").and_then(Value::as_str) {
+            Some("file" | "write") => picked_eq(in_obj, prev_obj, &["path"]),
+            Some("Glob" | "glob") => {
+                let pat = in_obj.get("pattern").or_else(|| in_obj.get("path")).filter(|v| !v.is_null());
+                match pat {
+                    Some(p) => prev_obj.len() == 1 && prev_obj.get("pattern") == Some(p),
+                    None => prev_obj.is_empty(),
+                }
+            }
+            _ => in_obj == prev_obj,
+        },
+        "fetch" => picked_eq(in_obj, prev_obj, &["url", "method"]),
+        "agent" => normalize_execute_input(raw, raw_input) == *prev_input,
+        _ => in_obj == prev_obj,
+    }
+}
+
+fn picked_eq(in_obj: &Map<String, Value>, prev_obj: &Map<String, Value>, keys: &[&str]) -> bool {
+    let mut expected = 0usize;
+    for &k in keys {
+        if let Some(v) = in_obj.get(k) {
+            expected += 1;
+            if prev_obj.get(k) != Some(v) {
+                return false;
+            }
+        }
+    }
+    prev_obj.len() == expected
+}
+
+fn normalize_execute_input(raw: &Value, raw_input: Option<&Value>) -> Value {
+    let tool = raw["tool"].as_str().unwrap_or("");
+    let Some(input) = raw_input else {
+        return Value::Object(Map::new());
+    };
     if tool == "Bun" {
-        let method = input["method"].as_str();
-        return Some(match method {
-            Some("file") => ("read".into(), status, pick_json(&input, &["path"])),
-            Some("write") => ("write".into(), status, pick_json(&input, &["path"])),
+        return match input["method"].as_str() {
+            Some("file" | "write") => pick_json(input, &["path"]),
             Some("Glob" | "glob") => {
                 let mut m = Map::new();
                 if let Some(pat) = input.get("pattern").or_else(|| input.get("path")).filter(|v| !v.is_null()) {
                     m.insert("pattern".into(), pat.clone());
                 }
-                ("glob".into(), status, Value::Object(m))
+                Value::Object(m)
             }
-            Some(m) => (format!("Bun.{m}"), status, input),
-            None => ("Bun".into(), status, input),
-        });
+            _ => input.clone(),
+        };
     }
     if tool == "fetch" {
-        return Some(("webfetch".into(), status, pick_json(&input, &["url", "method"])));
-    }
-    if tool == "search" {
-        return Some((CODEMODE_SEARCH_TOOL.into(), status, input));
+        return pick_json(input, &["url", "method"]);
     }
     if tool == "agent" {
         let label = input["label"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let prompt = input["prompt"].as_str().map(first_line).filter(|s| !s.is_empty());
-        let mut agent_input = input;
+        let mut agent_input = input.clone();
         if let Some(desc) = label.or(prompt)
             && let Some(m) = agent_input.as_object_mut()
         {
             m.insert("description".into(), Value::String(desc));
         }
-        return Some(("subagent".into(), status, agent_input));
+        return agent_input;
     }
-    if tool == "llm" {
-        return Some((CODEMODE_LLM_TOOL.into(), status, input));
-    }
-    Some((rules::current_name(tool).to_owned(), status, input))
+    input.clone()
 }
 
 fn is_edit_tool(name: &str) -> bool {
@@ -325,21 +395,57 @@ fn pick_json(input: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
-fn stable_json(value: &Value) -> String {
-    match value {
-        Value::Array(items) => {
-            let inner: Vec<String> = items.iter().map(stable_json).collect();
-            format!("[{}]", inner.join(","))
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let inner: Vec<String> = keys
-                .into_iter()
-                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), stable_json(&map[k])))
-                .collect();
-            format!("{{{}}}", inner.join(","))
-        }
-        other => serde_json::to_string(other).unwrap_or_default(),
+/// Computes in-group Output placement for flat `execute` calls under `full_codemode`
+/// (`packages/session-ui/src/timeline/script-output.ts:57-65`, `opencode#67434`): when a script's
+/// file changes follow it directly inside the group, its Output row moves after its last change.
+pub fn script_output_for_steps<'a>(steps: &[super::Step<'a>], flat: bool) -> crate::tools::script::OutputPlacement<'a> {
+    let mut out = crate::tools::script::OutputPlacement::default();
+    if !flat {
+        return out;
     }
+    for (i, st) in steps.iter().enumerate() {
+        let super::Step::Tool { id, name: "execute", status, input, metadata, .. } = st else { continue };
+        let mut last: Option<(&str, &str, usize)> = None;
+        for next in &steps[i + 1..] {
+            match next {
+                super::Step::Change { msg, script, index, .. } if *script == *id => last = Some((*msg, *script, *index)),
+                _ => break,
+            }
+        }
+        if let Some((msg, script, index)) = last {
+            let call = crate::tools::Call { id, name: "execute", status, input, metadata };
+            out.after_changes.insert(*id);
+            out.output_after.insert(crate::tools::script::change_id(msg, script, index), (*id, crate::tools::script_output_text(&call)));
+        }
+    }
+    out
+}
+
+/// Computes cross-block Output placement across top-level `blocks` in the New timeline
+/// (`changesAfter`, `packages/session-ui/src/timeline/script-output.ts:75-95`, `opencode#67434`):
+/// only when a standalone `Calls::One` `execute` row is followed directly by a `Calls::Files` row
+/// starting with that script's own changes.
+pub fn script_output_for_blocks<'a>(blocks: &[super::Block<'a>], flat: bool) -> crate::tools::script::OutputPlacement<'a> {
+    let mut out = crate::tools::script::OutputPlacement::default();
+    if !flat {
+        return out;
+    }
+    for (i, b) in blocks.iter().enumerate() {
+        let super::Block::Calls { kind: super::Calls::One, steps, .. } = b else { continue };
+        let Some(super::Step::Tool { id, name: "execute", status, input, metadata, .. }) = steps.first() else { continue };
+        let Some(super::Block::Calls { kind: super::Calls::Files, steps: next_steps, .. }) = blocks.get(i + 1) else { continue };
+        let mut last: Option<(&str, &str, usize)> = None;
+        for next in next_steps {
+            match next {
+                super::Step::Change { msg, script, index, .. } if *script == *id => last = Some((*msg, *script, *index)),
+                _ => break,
+            }
+        }
+        if let Some((msg, script, index)) = last {
+            let call = crate::tools::Call { id, name: "execute", status, input, metadata };
+            out.after_changes.insert(*id);
+            out.output_after.insert(crate::tools::script::change_id(msg, script, index), (*id, crate::tools::script_output_text(&call)));
+        }
+    }
+    out
 }

@@ -18,6 +18,7 @@
 pub mod codemode;
 mod view;
 
+pub use codemode::{script_output_for_blocks, script_output_for_steps};
 pub use view::{block_row, calls, events as events_row, file_run_head_is_card, group, subagent as subagent_row, thoughts};
 
 use opencode_kit::model::{Assistant, Attachment, Notice, Part, ToolStatus};
@@ -151,8 +152,8 @@ pub enum Block<'a> {
     /// row (`groupContent`'s `events`, `groupNotices`): "Started 2 shells".
     Events { key: String, steps: Vec<Step<'a>> },
     /// One subagent event, a call or a report, on a row of its own (`groupContent`'s
-    /// `subagent`, anomalyco/opencode#64017).
-    Subagent { key: String, step: Step<'a> },
+    /// `subagent`, anomalyco/opencode#64017); `at` locates its step directly inside the turn.
+    Subagent { key: String, step: Step<'a>, at: Loc },
     /// A question call, once answered, dismissed or failed (`question_row`).
     Question { id: &'a str, status: &'a ToolStatus, input: &'a serde_json::Value, metadata: &'a serde_json::Value },
     /// Thoughts on a row of their own, one after another with nothing between (`groupContent`'s
@@ -309,7 +310,7 @@ pub fn fold_with_flags<'a>(entries: &[Entry<'a>], live: bool, detail: &Detail, s
                 if let Some(ev) = events::notice_event(n) {
                     if ev.kind == events::Kind::Subagent {
                         flush(&mut out, &mut group, &mut at, &mut key);
-                        out.push(Block::Subagent { key: notice_row_key(n, detail), step: Step::Notice(n) });
+                        out.push(Block::Subagent { key: notice_row_key(n, detail), step: Step::Notice(n), at: Loc { entry: mi as u32, part: 0, kind: LocKind::Notice } });
                     } else if !ev.failed && launched(&group, &ev) {
                         group.push(Step::Notice(n));
                         at.push(Loc { entry: mi as u32, part: 0, kind: LocKind::Notice });
@@ -424,7 +425,7 @@ pub fn fold_with_flags<'a>(entries: &[Entry<'a>], live: bool, detail: &Detail, s
                     }
                 }
                 Part::Tool { id, name, title, status, input, files, metadata } => {
-                    if name == "execute" && let Some(flat_parts) = codemode::flatten_execute_parts(id, status, metadata, files, script_diffs) {
+                    if name == "execute" && let Some(flat_parts) = codemode::flatten_execute_parts(id, status, metadata, files, script_diffs, script_diffs) {
                         let (calls, errors): (Vec<_>, Vec<_>) = flat_parts.into_iter().partition(|p| !p.id.ends_with(":error"));
                         for p in calls {
                             let loc_kind = p.id.rsplit(":call:").next().and_then(|s| s.parse::<u32>().ok()).map_or(LocKind::Direct, LocKind::FlattenedCall);
@@ -507,7 +508,7 @@ fn place_tool<'a>(
     if rule.category == Category::Subagents {
         if placement != Placement::Hidden {
             flush(out, group, at, key);
-            out.push(Block::Subagent { key: format!("a-{id}"), step });
+            out.push(Block::Subagent { key: format!("a-{id}"), step, at: Loc { entry: mi as u32, part: pi as u32, kind: loc_kind } });
         }
         return;
     }
@@ -765,11 +766,4 @@ fn named_skill(st: &Step) -> bool {
         && call(st).is_some_and(|c| crate::tools::skill_name(&c).is_some())
 }
 
-/// Kept empty in the New timeline (`row.tsx`, `opencode#67341`): Script rows never dump inline Output.
-pub fn script_output_for_steps<'a>(_steps: &[Step<'a>], _flat: bool) -> crate::tools::script::OutputPlacement<'a> {
-    crate::tools::script::OutputPlacement::default()
-}
 
-pub fn script_output_for_blocks<'a>(_blocks: &[Block<'a>], _flat: bool) -> crate::tools::script::OutputPlacement<'a> {
-    crate::tools::script::OutputPlacement::default()
-}

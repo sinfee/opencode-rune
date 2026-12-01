@@ -172,7 +172,6 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
     if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !stopped_shell {
         return crate::disclosure::is_open(s, &key(c.id), default_open(s, c));
     }
-    let _ = after_changes;
     match c.name {
         "shell" if opencode_kit::model::shell_message(c.metadata) => {
             let has_err = matches!(c.metadata["status"].as_str(), Some("timeout" | "killed"))
@@ -180,6 +179,14 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
         }
         "shell" | "bash" => matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open(),
+        "execute" if s.full_codemode(cx.session) => {
+            let call = if crate::activity::rules::stopped(c.status, c.metadata) {
+                Call { status: &ToolStatus::Completed, ..*c }
+            } else {
+                *c
+            };
+            execute::shows_flat_body(&call, after_changes)
+        }
         "execute" => false,
         "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::draws_card(c),
         "websearch" => {
@@ -217,10 +224,19 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
         if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !stopped_shell {
             return error::card(s, p, cx.session, c);
         }
-        let _ = after_changes;
         match c.name {
             "shell" if opencode_kit::model::shell_message(c.metadata) => shell_message(s, p, cx, c),
             "shell" | "bash" => console::shell(s, p, cx, c),
+            // Under `full_codemode`, keep scripts as one flat Execute block (`tool-display.tsx:84,102`,
+            // `opencode#67434`); a stopped flat script draws as completed rather than failed.
+            "execute" if s.full_codemode(cx.session) => {
+                if crate::activity::rules::stopped(c.status, c.metadata) {
+                    let call = Call { status: &ToolStatus::Completed, ..*c };
+                    execute::execute(s, p, cx, &call, after_changes)
+                } else {
+                    execute::execute(s, p, cx, c, after_changes)
+                }
+            }
             "execute" => codemode::script_tool(s, p, cx, c),
             crate::turns::codemode::CODEMODE_SEARCH_TOOL => codemode::codemode_search_tool(s, p, cx, c),
             crate::turns::codemode::CODEMODE_LLM_TOOL => codemode::codemode_llm_tool(s, p, cx, c),
@@ -428,7 +444,11 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
         // A command reads left to right in any window; a path, a pattern or a task's words read
         // their own way, and fade at their own end.
         let dir = if t.code { rune::Direction::Ltr } else { rune::Direction::Auto };
-        words = words.child(readable(p, text(sub).key("subtitle").dir(dir).font(font).color(p.text).truncate_fade()).shrink().min_w(0.0));
+        let sub_el = readable(p, text(sub).key("subtitle").dir(dir).font(font).color(p.text).truncate_fade()).shrink().min_w(0.0);
+        // Intentionally align the monospace command onto the sans label's baseline (`basic-tool.css:79`,
+        // `shell-submessage.css:5`) rather than copying `timeline-next.css:713-717`'s `vertical-align: top`
+        // CSS line-box workaround, which leaves OpenMono sitting 1-2 px above Inter.
+        words = words.child(if t.code { crate::style::align_baseline(sub_el, UI, font) } else { sub_el });
     }
     for (k, a) in t.args.into_iter().enumerate() {
         let a = plain::one_line_owned(a);

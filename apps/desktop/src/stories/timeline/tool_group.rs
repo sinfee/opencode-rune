@@ -365,7 +365,21 @@ fn codemode_flattened_scene(s: &mut App) {
             "opencode-kit.error": "ReferenceError: frame is not defined",
             "toolCalls": [
                 { "tool": "search", "status": "completed", "input": { "namespace": "figma" } },
-                { "tool": "figma.get_frame", "status": "completed", "input": { "id": "1:2", "depth": 2 } },
+                {
+                    "tool": "figma.export_assets",
+                    "status": "completed",
+                    "input": {
+                        "id": "12:34",
+                        "configuration_options": "high-dpi",
+                        "tags": ["hero", "dark", "v2"],
+                        "payload": { "format": "png", "scale": 2, "transparent": true }
+                    }
+                },
+                {
+                    "tool": "browse.wait_for",
+                    "status": "completed",
+                    "input": { "tab": 905677, "selector": "form.usertext.cloneable", "timeout": 10000 }
+                },
                 { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
                 { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
                 { "tool": "Bun", "status": "completed", "input": { "method": "file", "path": "src/app.ts" } },
@@ -395,6 +409,7 @@ fn codemode_flattened_scene(s: &mut App) {
         Message::Assistant(Assistant { id: "msg_cm_a4".into(), completed: Some(4), parts: vec![Part::Text { text: "Unflattened fan-out Script row above.".into() }], ..Default::default() }),
     ];
     s.timeline_fx.expanded.insert("c-call_cm_flat:call:0".into());
+    s.timeline_fx.expanded.insert("tool:call_cm_flat:call:1".into());
     s.timeline_fx.expanded.insert("c-call_cm_fanout".into());
 }
 
@@ -411,6 +426,7 @@ fn codemode_script_cards_scene(s: &mut App) {
     let Some(t) = s.transcripts.get_mut(sid) else { return };
     let patch_a = "--- a/src/config.ts\n+++ b/src/config.ts\n@@ -1,2 +1,3 @@\n export const timeout = 5000;\n+export const retries = 3;\n export const host = \"api\";\n";
     let patch_b = "--- a/src/client.ts\n+++ b/src/client.ts\n@@ -1,2 +1,2 @@\n-export const mode = \"old\";\n+export const mode = \"next\";\n export const ready = true;\n";
+    let patch_add = "--- /dev/null\n+++ b/src/helper.ts\n@@ -0,0 +1,2 @@\n+export const version = 2;\n+export const ok = true;\n";
     let exec = Part::Tool {
         id: "call_cm_cards".into(),
         name: "execute".into(),
@@ -445,9 +461,11 @@ fn codemode_script_cards_scene(s: &mut App) {
                     "input": { "command": "bun test packages/session-ui" }
                 }
             ],
+            "opencode-kit.output": "{\"updated\":5,\"ok\":true}",
             "files": [
                 { "file": "src/config.ts", "status": "modified", "additions": 1, "deletions": 0, "patch": patch_a },
                 { "file": "src/client.ts", "status": "modified", "additions": 1, "deletions": 1, "patch": patch_b },
+                { "file": "src/helper.ts", "status": "added", "additions": 2, "deletions": 0, "patch": patch_add },
                 { "file": "assets/banner.png", "status": "added", "additions": 0, "deletions": 0 },
                 { "file": "dist/bundle.min.js", "status": "modified", "additions": 420, "deletions": 18 }
             ]
@@ -458,9 +476,7 @@ fn codemode_script_cards_scene(s: &mut App) {
         Message::Assistant(Assistant { id: "msg_cmsc_a1".into(), completed: Some(1), parts: vec![exec], ..Default::default() }),
         Message::Assistant(Assistant { id: "msg_cmsc_a2".into(), completed: Some(2), parts: vec![Part::Text { text: "Updated all four files.".into() }], ..Default::default() }),
     ];
-    s.timeline_fx.expanded.insert("c-call_cm_cards:call:0".into());
-    s.timeline_fx.expanded.insert("tool:call_cm_cards:call:0".into());
-    s.timeline_fx.expanded.insert("tool:call_cm_cards:call:2".into());
+    s.timeline_fx.expanded.insert("c-call_cm_cards".into());
 }
 
 fn codemode_waiting_shell_scene(s: &mut App) {
