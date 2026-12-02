@@ -2,29 +2,29 @@
   "generated_at": "2026-12-02",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "81e5d488bcc24575cf27c8fd5754b70f598ff27b",
+  "upstream_head": "b39609b5d426a501a32c73cb27068a107322501d",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "79cba5ecf6",
-  "post_1114_commit_count": 1090,
-  "post_1114_in_ledger": 389,
-  "post_1114_skipped": 701,
+  "rune_desktop_head": "77eb24fcd9",
+  "post_1114_commit_count": 1102,
+  "post_1114_in_ledger": 397,
+  "post_1114_skipped": 705,
   "post_1114_skipped_breakdown": {
-    "test-only": 46,
-    "ci-bench-deps": 38,
-    "docs-site-data": 119,
+    "test-only": 47,
+    "ci-bench-deps": 39,
+    "docs-site-data": 120,
     "tui-only": 40,
-    "cli-acp-only": 29,
+    "cli-acp-only": 30,
     "server-core-ai-codemode-internal": 429
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 410,
+  "total_ledger_rows": 418,
   "status_counts": {
-    "have it": 299,
-    "not applicable": 109,
+    "have it": 304,
+    "not applicable": 111,
     "differs on purpose": 1,
     "partly": 1,
-    "missing": 0
+    "missing": 1
   },
   "rows": [
     {
@@ -10501,6 +10501,241 @@
       "depends_on": "none",
       "risks": "none",
       "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-390",
+      "window": "post-1120",
+      "pr": 67305,
+      "sha": "694f39ef69",
+      "title": "feat(core): add worker update RPC and hello-refused protocol hint",
+      "merged": "2026-12-01",
+      "packages": [
+        "core",
+        "schema",
+        "protocol",
+        "client",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/core/src/machine/driver.ts",
+        "packages/schema/src/machine.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds server-side machine worker update RPC and hello-refused protocol hint, plus optional version?: string on MachineStatus (online) in generated TS client types.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side machine-worker RPC and protocol change; client delta only adds optional version?: string to generated TS MachineStatus (online) type. Zero app/desktop/ui changes and zero MachineStatus consumers in opencode-rune.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-391",
+      "window": "post-1120",
+      "pr": 67315,
+      "sha": "ecb1894e28",
+      "title": "feat(server,cli): add machine update endpoint and opencode machine update command",
+      "merged": "2026-12-02",
+      "packages": [
+        "server",
+        "cli",
+        "cli-rs",
+        "protocol",
+        "schema",
+        "client"
+      ],
+      "main_files": [
+        "packages/server/src/handlers/machine.ts",
+        "packages/cli/src/commands/handlers/machine/update.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Adds the server machine-update HTTP endpoint, opencode machine update CLI command, and generated TS client/protocol bindings.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server and CLI machine-worker update command plus generated TS client/OpenAPI bindings; zero app/desktop/ui changes and no machine-update UI in opencode-rune.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-392",
+      "window": "post-1120",
+      "pr": 67731,
+      "sha": "8b3bb7dda4",
+      "title": "feat(app): add a Full session row to the /fork picker",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/session/commands/fork-dialog.tsx",
+        "packages/app/src/session/fork-machine.ts",
+        "packages/app/src/session/fork.ts"
+      ],
+      "summary": "Prepends a searchable Full session row above newest-first prompts in the /fork picker so bare Enter forks the entire session with an empty composer.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "crates/opencode-runtime/src/machines/fork.rs",
+        "features/history/src/fork/machine.rs",
+        "features/history/src/fork/mod.rs"
+      ],
+      "status_evidence": "PR #2140 (dev 966423861d) adds Target/Boundary (Full | Before) to crates/opencode-runtime/src/machines/fork.rs and features/history/src/fork/machine.rs, prepends searchable Full session (dialog.fork.full) above prompts in features/history/src/fork/mod.rs, opens full forks with an empty composer, and supports full fixture forks.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-393",
+      "window": "post-1120",
+      "pr": 67546,
+      "sha": "3f8d69a055",
+      "title": "fix(app): sync external session archive events across session lists",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/server/data.ts",
+        "packages/app/src/home/projects/browse-view.tsx",
+        "packages/app/src/home/sessions/controller.tsx",
+        "packages/app/src/shell/titlebar/recent-sessions-model.ts",
+        "packages/app/src/shell/titlebar/sidebar-customized.tsx"
+      ],
+      "summary": "Syncs external session.archived and session.unarchived SSE events across active/archived session caches, fetches uncached older unarchived sessions, skips subagents, and filters archived sessions out of Home, Project Browser, Recent, and Customized lists.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client.rs",
+        "apps/desktop/src/session/events/mod.rs",
+        "apps/desktop/src/shell/view/home/browse.rs"
+      ],
+      "status_evidence": "PR #2144 (dev e09117cbe3) fixes apply_archive to clear archived-list entries on session.unarchived and fetch uncached older sessions via fetch_info, guards archive filing to root sessions, preserves existing archive timestamps, prepends restored sessions, forwards eventCreated on session.unarchived, and filters live-archived sessions in Project Browser.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-394",
+      "window": "post-1120",
+      "pr": 67544,
+      "sha": "db0e9d8e4f",
+      "title": "fix(app): show quotes instead of attachment counts in the prompt queue",
+      "merged": "2026-12-02",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/session/composer/queue-machine.ts",
+        "packages/app/src/session/composer/queue-panel.tsx"
+      ],
+      "summary": "Shows quote/note previews (bar + quoted text or icon + note label + optional comment) instead of attachment counts when a queued prompt has no text, and counts extra quotes separately from file attachments.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/en.json",
+        "queue/view.rs",
+        "queue/machine.rs",
+        "queue/edit.rs"
+      ],
+      "status_evidence": "PR #2151 (dev 89a56296d7) adds session.queue.{quotes,moreQuotes} i18n keys, Preview/RowLabel quote and note previews, and separate quote vs file attachment counts in the prompt queue.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-395",
+      "window": "post-1120",
+      "pr": 67760,
+      "sha": "15ea76f6d1",
+      "title": "fix(session-ui): keep opened group row spacing at 16px in New timeline",
+      "merged": "2026-12-02",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline-next/row.tsx",
+        "packages/session-ui/src/timeline-next/timeline-next.css"
+      ],
+      "summary": "Keeps opened context-tool-group header and item row spacing at 16 px (--timeline-gap-s) in New timeline, removes py-1 on grouped notices, and changes notice inner row min-height from 20 px to 16 px.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/turns/view.rs",
+        "crates/session-view/src/turn_errors.rs",
+        "crates/session-view/src/timeline/rhythm.rs"
+      ],
+      "status_evidence": "PR #2153 (dev 8c2fd22bcf) sets GROUP_GAP to rhythm::S (16.0), removes py(4.0) on grouped Step::Notice, changes notice min_h to 16.0, and aligns notice edge insets to 0.0.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-396",
+      "window": "post-1120",
+      "pr": 67765,
+      "sha": "9804b7f0ad",
+      "title": "fix(ui): remove hover pill on resize handles",
+      "merged": "2026-12-02",
+      "packages": [
+        "ui",
+        "session-ui",
+        "app"
+      ],
+      "main_files": [
+        "packages/ui/src/components/resize-handle.css",
+        "packages/session-ui/src/v2/components/session-review-v2.css",
+        "packages/app/src/shell/titlebar/tab-nav.css"
+      ],
+      "summary": "Removes the 4 x 40 / 40 x 4 hover and drag pill pseudo-element from all ResizeHandle edges (panels, bottom dock, review sidebar).",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/panels/src/view/mod.rs",
+        "features/panels/src/dock.rs",
+        "apps/desktop/src/plugin_host/native/sidebar.rs"
+      ],
+      "status_evidence": "PR #2157 (dev 77eb24fcd9) removes resize_pill from side/split/bottom panel resize handles and removes the hover/drag pill from the native panel/review sidebar resize handle.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-397",
+      "window": "post-1120",
+      "pr": 67759,
+      "sha": "b39609b5d4",
+      "title": "feat(app): pop settings into a separate window",
+      "merged": "2026-12-02",
+      "packages": [
+        "app",
+        "desktop"
+      ],
+      "main_files": [
+        "packages/app/src/settings/navigation.tsx",
+        "packages/app/src/settings/surface.tsx",
+        "packages/app/src/shell/shell.tsx",
+        "packages/desktop/src/main/windows/index.ts"
+      ],
+      "summary": "Allows popping Settings into a dedicated singleton window with custom drag titlebar, Open in new window button and command, and live cross-window settings and language sync.",
+      "size": "L",
+      "status": "missing",
+      "rune_files": [
+        "apps/desktop/src/workspace/windows/{mod,open,close,placement}.rs",
+        "apps/desktop/src/shell/view/settings_window.rs",
+        "features/settings/src/{shell,host,lib}.rs",
+        "apps/desktop/src/dialogs/settings/{feature,mod}.rs"
+      ],
+      "status_evidence": "Open PR #2163 adds the singleton popped-out Settings window, SettingsWindowShell titlebar, pop-out button and command, and live cross-window settings/zoom/language sync; awaiting CI and merge.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM",
+      "open_pr_note": "open PR #2163"
     }
   ],
   "browser_security_review": {
