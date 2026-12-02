@@ -34,7 +34,7 @@ pub fn confirm(title: &str, message: &str, primary: &str, cancel: &str) -> bool 
     }
     #[cfg(windows)]
     {
-        win::confirm(title, message, primary, cancel)
+        win::confirm(title, message, primary, cancel, false)
     }
     #[cfg(target_os = "macos")]
     {
@@ -49,6 +49,12 @@ pub fn confirm(title: &str, message: &str, primary: &str, cancel: &str) -> bool 
         let _ = (title, message, primary, cancel);
         false
     }
+}
+
+/// 公网操作的确认框默认选中取消，避免按回车误同意。
+#[cfg(windows)]
+pub fn confirm_default_cancel(title: &str, message: &str, primary: &str, cancel: &str) -> bool {
+    !rune::is_headless() && win::confirm(title, message, primary, cancel, true)
 }
 
 #[cfg(windows)]
@@ -87,7 +93,7 @@ mod win {
         unsafe { TaskDialogIndirect(&config, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
     }
 
-    pub(super) fn confirm(title: &str, message: &str, primary: &str, cancel: &str) -> bool {
+    pub(super) fn confirm(title: &str, message: &str, primary: &str, cancel: &str, default_cancel: bool) -> bool {
         let title = wide(title);
         let content = wide(message);
         let primary_w = wide(primary);
@@ -105,7 +111,7 @@ mod win {
         config.pszContent = content.as_ptr();
         config.cButtons = buttons.len() as u32;
         config.pButtons = buttons.as_ptr();
-        config.nDefaultButton = PRIMARY_ID;
+        config.nDefaultButton = if default_cancel { CANCEL_ID } else { PRIMARY_ID };
         let mut chosen: i32 = IDCANCEL;
         // SAFETY: all strings and button descriptors outlive the modal call, which writes `chosen`.
         let hr = unsafe { TaskDialogIndirect(&config, &mut chosen, std::ptr::null_mut(), std::ptr::null_mut()) };

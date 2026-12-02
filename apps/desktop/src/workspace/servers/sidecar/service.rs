@@ -104,7 +104,8 @@ pub(super) struct EnsureOptions<'a> {
 }
 
 pub(super) fn win7_state_dir() -> Option<PathBuf> {
-    crate::dirs::data().map(|dir| dir.join("backend-state"))
+    let folder = if browser_policy::network_restricted() { "backend-state" } else { "backend-state-unrestricted" };
+    crate::dirs::data().map(|dir| dir.join(folder))
 }
 
 /// Resolves `<XDG_STATE_HOME || <home>/.local/state>` from `var`.
