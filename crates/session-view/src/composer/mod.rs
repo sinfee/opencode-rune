@@ -102,6 +102,12 @@ pub fn is_stop_shortcut(ev: &KeyEvent) -> bool {
     crate::keymap::Bind::Stop.matches(ev)
 }
 
+/// `is_stop_shortcut`, following keyboard layout and physical-key fallback on non-Latin layouts
+/// (`packages/app/src/shell/commands/keymap.ts`, `opencode#66179`).
+pub fn is_stop_shortcut_tx(ev: &KeyEvent, tx: &Tx) -> bool {
+    crate::keymap::Bind::Stop.matches_tx(ev, tx)
+}
+
 /// Ghost toolbar button shared by Desktop's agent/model/effort pickers.
 pub fn ghost(p: &Pal, key: &str, label: &str, chevron: bool, color: Color) -> El {
     ghost_with(p, key, text(label.to_owned()).font(UI).color(color).truncate_fade(), chevron, false)
@@ -364,14 +370,73 @@ pub fn stopping<S: ComposerHost>(s: &S) -> bool {
     s.composer_busy() && !ready(s) && !s.composer_dictating()
 }
 
-/// ↵ (⌘↵ too): sends, or stops the run when Send shows as Stop, as Desktop does. A held ↵'s
-/// repeats never stop it.
-pub fn submit_or_stop<S: ComposerHost>(s: &mut S, tx: &mut Tx) {
-    // A queued prompt open for an edit goes back to the queue, even blank (`model.ts:550-556`).
-    if !stopping(s) || s.composer_editing() {
-        return s.composer_send(tx);
+/// Stop takes Send's place as soon as a send leaves the composer blank, so the second click of a
+/// double click on Send would stop the session it just prompted. A Stop click within 400 ms of a
+/// Send click is ignored; keyboard Stop is not delayed
+/// (`packages/app/src/composer/editor/editor.tsx:1603`, `opencode#67542`).
+pub const STOP_AFTER_SEND_SECS: f64 = 0.4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum StopGuardState {
+    #[default]
+    Ready,
+    Cooldown { until: f64 },
+}
+
+enum StopGuardEvent {
+    SendClicked { now: f64 },
+    StopClicked { now: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopGuardEffect {
+    None,
+    AllowStop,
+}
+
+impl StopGuardState {
+    fn step(&mut self, event: StopGuardEvent) -> StopGuardEffect {
+        match event {
+            StopGuardEvent::SendClicked { now } => {
+                *self = StopGuardState::Cooldown { until: now + STOP_AFTER_SEND_SECS };
+                StopGuardEffect::None
+            }
+            StopGuardEvent::StopClicked { now } => match *self {
+                StopGuardState::Cooldown { until } if now < until => StopGuardEffect::None,
+                _ => {
+                    *self = StopGuardState::Ready;
+                    StopGuardEffect::AllowStop
+                }
+            },
+        }
     }
-    if !tx.key_repeat() {
+}
+
+thread_local! {
+    static SUBMIT_STOP_GUARD: std::cell::Cell<StopGuardState> = const { std::cell::Cell::new(StopGuardState::Ready) };
+}
+
+/// Records a pointer click on Send/Steer/Queue (`editor.tsx:1592,1736,1752`, `opencode#67542`).
+pub fn record_send_click<S: ComposerHost>(s: &S) {
+    let now = s.clock();
+    SUBMIT_STOP_GUARD.with(|cell| {
+        let mut st = cell.get();
+        let _ = st.step(StopGuardEvent::SendClicked { now });
+        cell.set(st);
+    });
+}
+
+/// Stops the run on a pointer Stop click unless it arrived within [`STOP_AFTER_SEND_SECS`] of a
+/// Send click (`editor.tsx:1587,1720`, `opencode#67542`).
+pub fn stop_from_click<S: ComposerHost>(s: &mut S, tx: &mut Tx) {
+    let now = s.clock();
+    let allow = SUBMIT_STOP_GUARD.with(|cell| {
+        let mut st = cell.get();
+        let eff = st.step(StopGuardEvent::StopClicked { now });
+        cell.set(st);
+        eff == StopGuardEffect::AllowStop
+    });
+    if allow {
         s.composer_stop(tx);
     }
 }
@@ -480,11 +545,14 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
             let b = if s.composer_shell_mode() { b.tab_index(-1) } else { b };
             b.help(label).help_above().on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 if stop {
-                    s.composer_stop(tx);
-                } else if s.composer_shift_held() {
-                    s.composer_send_in_place(tx);
+                    stop_from_click(s, tx);
                 } else {
-                    s.composer_send(tx);
+                    record_send_click(s);
+                    if s.composer_shift_held() {
+                        s.composer_send_in_place(tx);
+                    } else {
+                        s.composer_send(tx);
+                    }
                 }
             })
         } else {
@@ -620,7 +688,15 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                         .on_input_change(S::composer_on_change)
                                         .on_input_key(S::composer_on_key)
                                         .on_input_paste(attachments::paste::<S>)
-                                        .on_submit(submit_or_stop::<S>),
+                                        // Like the TUI and Desktop, blank Enter never interrupts
+                                        // (`packages/app/src/composer/machine.ts:405`, `opencode#60977`);
+                                        // only Stop, Escape and Ctrl+G do. Held Enter repeats are ignored
+                                        // (`editor.tsx:390`).
+                                        .on_submit(|s: &mut S, tx: &mut Tx| {
+                                            if !tx.key_repeat() {
+                                                s.composer_send(tx);
+                                            }
+                                        }),
                                     )
                                     .children(ghost_overlay)
                                 },

@@ -8,7 +8,7 @@ use super::{ADD_PROJECT_KEY, Choice, Effort, FAVORITES, FREE, Item, Kind, Model,
 use super::hover::ModelHover;
 use crate::composer::ComposerHost;
 use crate::palette::Pal;
-use crate::popover::{self as pop, Nav, cycle, nav};
+use crate::popover::{self as pop, Nav, cycle, nav_tx};
 
 /// Host hooks for the agent, model and effort pickers. The provided methods are the pickers'
 /// behaviour; a host overrides only the hooks above them.
@@ -40,6 +40,11 @@ pub trait PickerHost: ComposerHost {
     }
     /// What the server last said the open session runs with (either part may be empty).
     fn picker_running(&self) -> Option<Selection>;
+    /// Whether the open session has a staged revert (`packages/app/src/composer/submit.ts`
+    /// `applySelection`: committing a revert can move the session's model, so it must be re-applied).
+    fn picker_reverted(&self) -> bool {
+        false
+    }
     /// The model when neither the session nor its agent names one.
     fn picker_fallback_model(&self) -> Option<ModelRef> {
         None
@@ -120,16 +125,16 @@ pub trait PickerHost: ComposerHost {
     /// `pick` with the effort its model inherits now, when it chose none: the saved effort
     /// and the configured one may have changed since it was kept (`composer/selection.ts`
     /// `variant.current`).
-    fn with_inherited(&self, mut pick: Selection) -> Selection {
-        if pick.effort == Effort::Inherited {
-            pick.model.variant = self.pickers().inherited_effort(&pick.agent, &pick.model.key(), self.picker_draft());
-        }
-        pick
+    fn with_inherited(&self, pick: Selection) -> Selection {
+        self.pickers().resolve_selection(pick, self.picker_draft())
     }
 
-    /// What the next prompt switches the session to: a pick that differs from what it runs
-    /// with. An agent switch can move the model, so the model goes with it, as Desktop sends it.
-    /// A new session takes what the toolbar shows, so it starts as it says.
+    /// What the next prompt switches the session to (`packages/app/src/composer/submit.ts`
+    /// `applySelection`): compares the composer's displayed selection against what the server
+    /// actually stores on the session (`picker_running`), never against client-side fallback
+    /// defaults (`durable`). When the server session has no model pinned (`session.model = null`),
+    /// differs from the composer, has a staged revert, or lags a recent switch from this client,
+    /// the composer's selection goes out so the server pins and runs the exact model shown.
     fn picked_choice(&self) -> (Option<String>, Option<ModelRef>) {
         if let Some((id, info)) = self.picker_subagent() {
             let picked = self.pickers().selections.get(&id);
@@ -137,15 +142,28 @@ pub trait PickerHost: ComposerHost {
             let model = picked.map(|p| p.model.clone()).unwrap_or(info.model);
             return (Some(agent).filter(|a| !a.is_empty()), Some(model).filter(|m| !m.id.is_empty()));
         }
+        let scope = self.picker_scope();
         let draft = self.picker_draft();
-        let picked = match self.pickers().selections.get(&self.picker_scope()) {
-            Some(p) => self.with_inherited(p.clone()),
-            None if draft => self.durable(),
-            None => return (None, None),
+        let pk = self.pickers();
+        let has_override = pk.selections.get(&scope).is_some();
+        let picked = self.selection();
+        if draft {
+            let agent = (!picked.agent.is_empty()).then(|| picked.agent.clone());
+            let model = (!picked.model.id.is_empty()).then(|| picked.model.clone());
+            return (agent, model);
+        }
+        let running = self.picker_running();
+        let running_agent = running.as_ref().map(|i| i.agent.as_str()).filter(|a| !a.is_empty());
+        let running_model = running.as_ref().map(|i| &i.model).filter(|m| !m.id.is_empty());
+        let agent = match running_agent {
+            Some(cur) => (picked.agent != cur && !picked.agent.is_empty()).then(|| picked.agent.clone()),
+            None => (!picked.agent.is_empty() && (has_override || !pk.agents.is_empty())).then(|| picked.agent.clone()),
         };
-        let now = self.durable();
-        let agent = (draft || picked.agent != now.agent).then(|| picked.agent.clone());
-        let model = (agent.is_some() || picked.model != now.model).then(|| picked.model.clone()).filter(|m| !m.id.is_empty());
+        let model_matches = running_model.is_some_and(|cur| super::same_model(cur, &picked.model));
+        let lag = pk.last_switched.get(&scope).is_some_and(|last| !super::same_model(last, &picked.model));
+        let model = (agent.is_some() || self.picker_reverted() || !model_matches || lag)
+            .then(|| picked.model.clone())
+            .filter(|m| !m.id.is_empty());
         (agent, model)
     }
 
@@ -430,9 +448,17 @@ pub trait PickerHost: ComposerHost {
         }
         if draft && kind != Kind::Agent { pk.remember_draft_pick(&session, &selected); }
         let live = !self.picker_draft();
-        let durable = self.durable();
+        let running = self.picker_running();
         let pk = self.pickers_mut();
-        if live && selected == durable { pk.selections.remove(&session); } else { pk.selections.insert(session.clone(), selected); }
+        let matches_server = live
+            && running.as_ref().is_some_and(|cur| {
+                !cur.agent.is_empty()
+                    && cur.agent == selected.agent
+                    && !cur.model.id.is_empty()
+                    && super::same_model(&cur.model, &selected.model)
+            })
+            && !pk.last_switched.get(&session).is_some_and(|last| !super::same_model(last, &selected.model));
+        if matches_server { pk.selections.remove(&session); } else { pk.selections.insert(session.clone(), selected); }
         self.picker_changed(&session);
         true
     }
@@ -604,7 +630,7 @@ fn picker_keys<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if open == Kind::Model && super::workspace::header_menu_key(s, ev, tx) { return true; }
         if open == Kind::Model && flyout_key(s, ev, tx) { return true; }
         let is_space = matches!(&ev.key, Key::Text(t) if t == " ") && ev.mods == Default::default();
-        match nav(ev) {
+        match nav_tx(ev, tx) {
             Some(Nav::Close) => s.close_picker_with(menu::CloseReason::Escape, tx),
             // In the model dialog Tab moves on to Connect and Manage, as Desktop's does.
             Some(Nav::Leave) if open == Kind::Model => return false,
@@ -639,7 +665,7 @@ fn picker_keys<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 let eff = menu::step(&mut s.pickers_mut().menu, menu::Event::Jump { last: ev.key == Key::End, items: &keys });
                 s.apply_menu_effect(eff, tx);
             }
-            None if crate::keymap::Bind::Favorite.matches(ev) && open == Kind::Model => {
+            None if crate::keymap::Bind::Favorite.matches_tx(ev, tx) && open == Kind::Model => {
                 if let Some(key) = s.picker_active() { s.toggle_favorite(&key, false); }
                 s.model_list_keyed();
             }

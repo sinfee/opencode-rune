@@ -49,7 +49,7 @@ pub enum RowContent {
     Pending { id: String, pending_key: String, above: bool, below: bool, top: f32, fold: Fold },
     /// A switched agent or model, a move, updated instructions (`turn_errors`), and what sits
     /// beside it should it draw as a divider, and the room over it as a line (`rhythm`).
-    Notice(usize, Run, f32),
+    Notice { message: usize, alongside: Option<usize>, from: Option<usize>, run: Run, pt: f32 },
     /// A background shell or subagent that came back, its message still waiting in the inbox:
     /// the notice it shows as once delivered, under the same row key, and the room over it.
     PendingNotice(String, bool, f32),
@@ -267,27 +267,26 @@ impl RowSpec {
                     let feather = k.get(&crate::disclosure::FOLD_FEATHER).to_bits();
                     let detail = s.timeline_detail();
                     let script_diffs = s.full_codemode(&t.session);
-                    // A group of thoughts alone opens by its first thought's key (`r-`); an open
-                    // group's inner row gaps also depend on nested tool toggles (`tool:`),
-                    // while its inner `virtual_rows` closure still builds mounted steps with live `s`.
+                    let flatten_cm = s.flatten_code_mode();
+                    let flat_exec = script_diffs && !flatten_cm;
                     let thoughts = s.expanded().stamp("r-");
                     let tools_exp = open.then(|| s.expanded().stamp("tool:"));
                     let look = (p.theme, p.generation, p.dark, opencode_i18n::locale().id(), crate::style::hover_none());
                     let ver = (
                         &t.session,
-                        group_hash::of(s, t, *start..*end, &detail, script_diffs),
+                        group_hash::of(s, t, *start..*end, &detail, script_diffs, flatten_cm),
                         open.then_some((*start, *end)),
                         *block,
                         *live,
                         [pt.to_bits(), self.room_under(s).to_bits(), fade.to_bits()],
                         look,
                         (self.streaming, open),
-                        (fold, feather, crate::style::content_w().to_bits(), crate::scroller::device_scale().to_bits(), detail, script_diffs, s.shell_output_version(), crate::style::sticky_top().to_bits(), s.reduced_motion(), thoughts, tools_exp, s.smooth_timeline()),
+                        (fold, feather, crate::style::content_w().to_bits(), crate::scroller::device_scale().to_bits(), detail, (script_diffs, flatten_cm), s.shell_output_version(), crate::style::sticky_top().to_bits(), s.reduced_motion(), thoughts, tools_exp, s.smooth_timeline()),
                     );
                     return rune::memo(self.key.clone(), ver, || {
                         ROW_BUILDS.set(ROW_BUILDS.get() + 1);
-                        let blocks = turns::fold_with_flags(&entries(&t.messages[*start..*end], &detail), *live, &detail, script_diffs);
-                        self.wrap(s, turns::block_row(s, p, &t.session, &blocks, *block, *start..*end, *live, fade, *pt, script_diffs))
+                        let blocks = turns::fold_with_flags(&entries(&t.messages[*start..*end], &detail), *live, &detail, script_diffs, flatten_cm);
+                        self.wrap(s, turns::block_row(s, p, &t.session, &blocks, *block, *start..*end, *live, fade, *pt, flat_exec))
                     });
                 }
                 RowContent::User { message, above, below, top, fold } => {
@@ -355,8 +354,18 @@ impl RowSpec {
                     None => col(),
                 }
             }
-            RowContent::Notice(i, run, pt) => match &t.messages[*i] {
-                Message::Notice(n) => col().w_full().pt(*pt).child(crate::turn_errors::notice(s, p, n, *run)),
+            RowContent::Notice { message, alongside, from, run, pt } => match &t.messages[*message] {
+                Message::Notice(n) => {
+                    let along_n = alongside.and_then(|j| match &t.messages[j] {
+                        Message::Notice(x) => Some(x),
+                        _ => None,
+                    });
+                    let from_n = from.and_then(|j| match &t.messages[j] {
+                        Message::Notice(x) => Some(x),
+                        _ => None,
+                    });
+                    col().w_full().pt(*pt).child(crate::turn_errors::notice_with(s, p, n, along_n, from_n, *run))
+                }
                 _ => unreachable!(),
             },
             RowContent::PendingNotice(id, _, pt) => match s.inbox_for(&t.session).and_then(|i| i.waiting_notices().find(|n| &n.id == id)) {
@@ -389,13 +398,15 @@ impl RowSpec {
             RowContent::Turn { start, end, block, live, pt, loc, .. } => {
                 let detail = s.timeline_detail();
                 let script_diffs = s.full_codemode(&t.session);
+                let flatten_cm = s.flatten_code_mode();
+                let flat_exec = script_diffs && !flatten_cm;
                 if self.key.starts_with("a-")
                     && let Some(at) = loc
                     && let Some(step) = at.step(&t.messages[*start..*end], script_diffs)
                 {
                     return self.wrap(s, turns::subagent_row(s, p, &t.session, &step).pt(*pt));
                 }
-                let blocks = turns::fold_with_flags(&entries(&t.messages[*start..*end], &detail), *live, &detail, script_diffs);
+                let blocks = turns::fold_with_flags(&entries(&t.messages[*start..*end], &detail), *live, &detail, script_diffs, flatten_cm);
                 match blocks.get(*block) {
                     Some(Block::Text { key, body, live, msg, part }) => {
                         let message = key.strip_prefix("t-").and_then(|k| k.rsplit_once('-')).map(|(id, _)| id);
@@ -407,7 +418,7 @@ impl RowSpec {
                         }
                         text
                     }
-                    _ => turns::block_row(s, p, &t.session, &blocks, *block, *start..*end, *live, fade, *pt, script_diffs),
+                    _ => turns::block_row(s, p, &t.session, &blocks, *block, *start..*end, *live, fade, *pt, flat_exec),
                 }
             }
         };
@@ -660,7 +671,7 @@ pub fn row_message<S: TimelineHost>(s: &S, t: &Transcript, key: &str) -> Option<
     match &r.content {
         RowContent::User { message, .. } | RowContent::Error { message, .. } | RowContent::Compaction { message, .. } | RowContent::TurnText { message, .. } => Some(*message),
         RowContent::TurnTail { anchor, .. } | RowContent::TurnFooter { anchor, .. } => Some(*anchor),
-        RowContent::Notice(i, ..) => Some(*i),
+        RowContent::Notice { message, .. } => Some(*message),
         RowContent::Turn { start, .. } | RowContent::ToolImages { start, .. } => Some(*start),
         RowContent::TurnDiff { idle, .. } => Some(*idle),
         RowContent::UserImages { id, .. } => t.messages.iter().position(|m| m.id() == id),
@@ -706,8 +717,8 @@ pub fn part_gap(prev: Option<bool>, tool: bool) -> f32 {
 
 /// A turn's rows, `steps` being its messages `start..end` one for one. `live`: these steps end
 /// the transcript and the last one is still running.
-pub fn turn_rows(out: &mut Vec<RowSpec>, steps: &[Entry], start: usize, end: usize, live: bool, detail: &crate::detail::Detail, script_diffs: bool) {
-    let blocks = turns::fold_with_flags(steps, live, detail, script_diffs);
+pub fn turn_rows(out: &mut Vec<RowSpec>, steps: &[Entry], start: usize, end: usize, live: bool, detail: &crate::detail::Detail, script_diffs: bool, flatten_cm: bool) {
+    let blocks = turns::fold_with_flags(steps, live, detail, script_diffs, flatten_cm);
     // Whether the row above was a tool; `None` above the turn's first row.
     let mut prev: Option<bool> = None;
     for (i, b) in blocks.into_iter().enumerate() {
