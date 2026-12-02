@@ -415,6 +415,9 @@ impl Pickers {
         let find = |provider: &str, id: &str| self.models.iter().find(|m| m.provider == provider && m.id == id && connected(provider));
         let pick = |m: &Model| ModelRef { id: m.id.clone(), provider: m.provider.clone(), variant: String::new() };
         let configured = self.configured.clone().filter(|c| find(&c.provider, &c.id).is_some());
+        if browser_policy::network_restricted() {
+            return configured;
+        }
         configured
             .or_else(|| self.prefs.recent.iter().find_map(|k| k.split_once(':').and_then(|(p, id)| find(p, id))).map(pick))
             .or_else(|| match self.provider_order.is_empty() {
