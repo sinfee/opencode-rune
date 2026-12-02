@@ -136,6 +136,11 @@ fn save(list: &[Server]) {
 /// thread only.
 pub fn check(url: &str, password: Option<&str>, timeout: Duration) -> Health {
     use opencode_kit::servers::probe::{RequestError, info};
+    if browser_policy::local_only() && !url::Url::parse(url).is_ok_and(|url| {
+        url.host_str().is_some_and(browser_policy::is_strict_loopback_ip)
+    }) {
+        return Health::Unreachable;
+    }
     let http = opencode_kit::servers::HttpBase { url: url.to_owned(), password: password.map(str::to_owned) };
     match info(&http, timeout) {
         Ok(_) => Health::Healthy,
@@ -146,6 +151,9 @@ pub fn check(url: &str, password: Option<&str>, timeout: Duration) -> Health {
 
 /// `servers.add`: by address, replacing the one saved there; its health is checked afresh.
 pub fn add(s: &mut App, server: machine::Saved) {
+    if browser_policy::local_only() {
+        return;
+    }
     let Some(url) = pairing::normalize(&server.http.url) else { return };
     let entry = Server { url: url.clone(), password: server.http.password, name: server.name };
     with(|r| {
