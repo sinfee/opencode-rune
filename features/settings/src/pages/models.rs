@@ -245,7 +245,11 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let searching = !s.settings_pages().search.text.trim().is_empty();
     let split = opencode_kit::model::split_free_models(groups(s));
     let managed = console_group(s);
-    let mut body = col().key("settings-models").w_full().gap(12.0);
+    let mut body = col()
+        .key("settings-models")
+        .w_full()
+        .gap(12.0)
+        .child(super::custom_provider::view(s, p));
     if split.groups.is_empty() && split.free.is_none() {
         let status = if searching {
             tab_no_results(p, "settings-models-empty", &s.settings_pages().search.text)
