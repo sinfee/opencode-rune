@@ -65,7 +65,7 @@ static ABOUT_ASKED: std::sync::Once = std::sync::Once::new();
 
 /// The contributors past the 16 credited, as GitHub's contributor list's last page says.
 fn about_other_contributors(s: &App) -> u32 {
-    if !crate::headless() {
+    if !crate::headless() && !browser_policy::local_only() {
         ABOUT_ASKED.call_once(|| {
             let waker = (*s.waker).clone();
             rune::task::spawn("about-contributors", move || {

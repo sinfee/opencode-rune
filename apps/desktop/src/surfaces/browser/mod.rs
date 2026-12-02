@@ -316,6 +316,9 @@ mod native {
 
         /// No engine can drive live tabs in this build (`Unsupported` or `Fault::NotPublished`).
         pub(crate) fn browser_unsupported(&self) -> bool {
+            if browser_policy::local_only() {
+                return true;
+            }
             #[cfg(windows)]
             if harness_log::legacy_windows() {
                 // Win7 链接改用随包 Chromium，内置 CEF 需要单独验收。
@@ -576,6 +579,9 @@ mod native {
             context: browser_pane::ContextKind,
             driver: Option<browser_pane::TabDriver>,
         ) -> u64 {
+            if browser_policy::local_only() {
+                return 0;
+            }
             let agent_driven = driver.is_some();
             let candidate = if from_address {
                 browser_pane::resolve_address(url)
@@ -786,7 +792,9 @@ mod native {
         }
 
         pub fn start_browser_install(&mut self) {
-            self.workspace_panes.browser.host.start_install();
+            if !browser_policy::local_only() {
+                self.workspace_panes.browser.host.start_install();
+            }
         }
     }
 }

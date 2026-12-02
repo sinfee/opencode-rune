@@ -72,6 +72,9 @@ pub fn pack_dir() -> Option<PathBuf> {
 
 /// A file needs the CJK faces: fetches them unless they are here or on their way.
 pub fn want() {
+    if browser_policy::local_only() {
+        return;
+    }
     let _ = pack_dir();
     PACK.with_borrow_mut(|pack| {
         if !matches!(pack, Pack::Missing) || rune::is_headless() {

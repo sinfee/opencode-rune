@@ -23,6 +23,12 @@ mod local_path;
 mod osc8_display;
 pub mod preview;
 mod workspace_root;
+
+/// 专用启动入口启用本地模式时，关闭 Rune 内置的公网功能。
+pub fn local_only() -> bool {
+    std::env::var_os("OPENCODE_RUNE_LOCAL_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub use app_links::{
     AppSchemeAction, AppSchemeSource, classify_app_link, is_confirmed_app_scheme_url,
     is_page_only_app_scheme, is_safe_os_external_url, is_strict_rfc3986_uri,

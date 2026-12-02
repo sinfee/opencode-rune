@@ -80,6 +80,9 @@ pub fn record(kind: &str, fields: &[(&str, &str)]) -> bool {
 /// recording is on. Every external link in the app goes through here, so none can skip the record.
 #[allow(clippy::disallowed_methods)]
 pub fn open_url(tx: &mut rune::Tx, url: &str) -> bool {
+    if browser_policy::local_only() {
+        return false;
+    }
     if record("openExternal", &[("url", url)]) {
         return true;
     }
