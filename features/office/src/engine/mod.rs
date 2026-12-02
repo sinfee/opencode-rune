@@ -164,7 +164,7 @@ fn start_transition(guard: &mut State) {
 fn boot_worker(generation: u64) {
     let installed = match installer::installed() {
         Some(found) => found,
-        None if browser_policy::local_only() => return fail_boot(generation, Fault::NotPublished),
+        None if browser_policy::network_restricted() => return fail_boot(generation, Fault::NotPublished),
         None => {
             let release = match source::latest() {
                 Ok(rel) => rel,

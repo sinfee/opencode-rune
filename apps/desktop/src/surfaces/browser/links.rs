@@ -186,6 +186,26 @@ impl App {
             if destination_origin(trimmed).is_none() {
                 return;
             }
+            if browser_policy::network_restricted() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if allow_artifacts && !agent && self.live() && !browser_policy::local_only()
+                    && self.external_url_allowed_for_session(sid, trimmed)
+                    && let Ok(url) = url::Url::parse(trimmed)
+                    && url.as_str().len() <= 1024
+                {
+                    let url = url.to_string();
+                    self.job(move |_| {
+                        let details = format!("将在浏览器中打开以下完整地址，地址中的路径和查询参数会随导航发送。\n\n{url}\n\n浏览器会按自身设置加载页面和子资源。");
+                        let approved = opencode_feature_updater::dialog::confirm("确认打开网页", &details, "打开一次", "取消");
+                        Box::new(move |_, tx| {
+                            if approved {
+                                harness_log::open_approved_web(tx, &url);
+                            }
+                        })
+                    });
+                }
+                return;
+            }
             // Match official (`packages/app/src/runtime/plugin/render.tsx:229`): Shift, Ctrl, Cmd,
             // Alt, or middle-click bypasses the pane and opens in the OS default browser. Terminal
             // clicks pass `shift_override = Some(shift)` because Ctrl/Cmd is the terminal link

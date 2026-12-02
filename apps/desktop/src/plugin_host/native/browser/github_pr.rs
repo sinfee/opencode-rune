@@ -228,7 +228,7 @@ pub fn read(url: &str) -> Option<PullRequestInfo> {
 /// Triggers a non-blocking background fetch for `url` when stale or missing, waking `waker` on
 /// completion.
 pub fn load(url: &str, waker: Option<rune::Waker>) {
-    if browser_policy::local_only() {
+    if browser_policy::network_restricted() {
         return;
     }
     let Some(pr) = parse_github_pr(url) else { return };

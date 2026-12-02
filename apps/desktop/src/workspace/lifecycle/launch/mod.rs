@@ -676,7 +676,7 @@ fn engine_fetch(s: &mut App) {
     if harness_log::legacy_windows() {
         return;
     }
-    if !browser_policy::local_only() && !s.use_mock_browser() && s.plugins.plugin_available(crate::surfaces::browser::PLUGIN) {
+    if !browser_policy::network_restricted() && !s.use_mock_browser() && s.plugins.plugin_available(crate::surfaces::browser::PLUGIN) {
         s.workspace_panes.browser.host.fetch_in_background();
     }
 }

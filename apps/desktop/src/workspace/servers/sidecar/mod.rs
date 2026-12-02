@@ -50,8 +50,11 @@ static STARTED: Once = Once::new();
 /// Whether this process manages its own local OpenCode background service (windowed runs with no
 /// explicit --server, OPENCODE_SERVER_URL, --fixture, or --demo).
 pub fn managed() -> bool {
-    if crate::headless() || crate::arg("--server").is_some() || crate::arg("--fixture").is_some() || crate::demo::requested() {
+    if crate::headless() || crate::servers::explicit_server().is_some() || crate::arg("--fixture").is_some() || crate::demo::requested() {
         return false;
+    }
+    if browser_policy::network_restricted() {
+        return true;
     }
     let explicit_env = std::env::var_os("OPENCODE_SERVER_URL")
         .and_then(|v| v.into_string().ok())

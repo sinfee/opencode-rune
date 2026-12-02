@@ -399,7 +399,7 @@ fn send(
     stash: &opencode_plugin_runtime::bytes::ByteStash,
     vm: u64,
 ) -> Data {
-    if browser_policy::local_only() {
+    if browser_policy::network_restricted() {
         return server_err("本地模型模式已禁用插件 HTTP 请求。".into());
     }
     let timeout = Duration::from_secs_f64(r.timeout.unwrap_or(30.0).max(0.1));

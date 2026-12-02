@@ -34,7 +34,7 @@ struct Cache {
 static CACHE: OnceLock<(Mutex<Cache>, Condvar)> = OnceLock::new();
 
 pub fn get(url: &str) -> Result<Vec<u8>, String> {
-    if browser_policy::local_only() {
+    if browser_policy::network_restricted() {
         return Err("本地模型模式已禁用远程图片和图标。".into());
     }
     if !browser_policy::is_public_http_url(url) {

@@ -56,6 +56,7 @@ fn on() -> bool {
 }
 
 pub fn enabled() -> bool {
+    if browser_policy::network_restricted() { return false; }
     match std::env::var_os("OPENCODE_RUNE_OTEL").and_then(|v| v.into_string().ok()).as_deref() {
         Some("0") => false,
         Some("1") => true,

@@ -74,6 +74,13 @@ fn apply_service_overrides(env: &mut BTreeMap<String, String>, isolated: bool) {
     env.insert("OPENCODE_EXPERIMENTAL_FILEWATCHER".into(), "true".into());
     env.insert("OPENCODE_CLIENT".into(), "desktop".into());
 
+    if browser_policy::network_restricted() {
+        env.insert("OPENCODE_RUNE_RESTRICT_NETWORK".into(), "1".into());
+        // 私有地址直连，避免把模型请求交给系统或环境中的 HTTP 代理。
+        env.retain(|key, _| !["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_USE_ENV_PROXY", "OTEL_EXPORTER_OTLP_ENDPOINT"]
+            .iter().any(|name| key.eq_ignore_ascii_case(name)));
+    }
+
     if crate::updater::build_channel() == "win7-compact" && let Some(state) = super::service::win7_state_dir() {
         // 与桌面探测同一服务登记目录，避免接管 V2 桌面已经启动的后台进程。
         env.insert("XDG_STATE_HOME".into(), state.to_string_lossy().into_owned());

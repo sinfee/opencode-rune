@@ -80,9 +80,23 @@ pub fn record(kind: &str, fields: &[(&str, &str)]) -> bool {
 /// recording is on. Every external link in the app goes through here, so none can skip the record.
 #[allow(clippy::disallowed_methods)]
 pub fn open_url(tx: &mut rune::Tx, url: &str) -> bool {
-    if browser_policy::local_only() {
+    if browser_policy::network_restricted() {
         return false;
     }
+    open_url_impl(tx, url)
+}
+
+/// 仅用于已在桌面原生对话框中确认的本次网页导航。
+pub fn open_approved_web(tx: &mut rune::Tx, url: &str) -> bool {
+    if browser_policy::local_only() || !browser_policy::is_safe_os_external_url(url) ||
+        !matches!(url.split_once(':').map(|(scheme, _)| scheme), Some("http" | "https")) {
+        return false;
+    }
+    open_url_impl(tx, url)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn open_url_impl(tx: &mut rune::Tx, url: &str) -> bool {
     if record("openExternal", &[("url", url)]) {
         return true;
     }

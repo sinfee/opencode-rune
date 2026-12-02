@@ -29,6 +29,15 @@ pub fn local_only() -> bool {
     std::env::var_os("OPENCODE_RUNE_LOCAL_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+/// 定制桌面默认限制外联。旧的本地模型入口始终保持其原有的严格限制。
+pub fn network_restricted() -> bool {
+    local_only() || match std::env::var("OPENCODE_RUNE_RESTRICT_NETWORK").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => option_env!("OPENCODE_RUNE_BUILD_CHANNEL") == Some("win7-compact"),
+    }
+}
+
 pub use app_links::{
     AppSchemeAction, AppSchemeSource, classify_app_link, is_confirmed_app_scheme_url,
     is_page_only_app_scheme, is_safe_os_external_url, is_strict_rfc3986_uri,

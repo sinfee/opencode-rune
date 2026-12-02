@@ -100,7 +100,7 @@ fn redeem_at_once(link: &Link) -> Redeemed {
 
 /// `GET /auth/connect/<code>` on `url`: the session token, or whether the server refused it (401).
 fn connect(url: &str, code: &str) -> Result<String, bool> {
-    if browser_policy::local_only() {
+    if browser_policy::network_restricted() {
         return Err(false);
     }
     let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(Duration::from_secs(5))).http_status_as_error(false).build().into();

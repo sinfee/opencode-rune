@@ -72,7 +72,7 @@ pub fn pack_dir() -> Option<PathBuf> {
 
 /// A file needs the CJK faces: fetches them unless they are here or on their way.
 pub fn want() {
-    if browser_policy::local_only() {
+    if browser_policy::network_restricted() {
         return;
     }
     let _ = pack_dir();

@@ -316,7 +316,7 @@ mod native {
 
         /// No engine can drive live tabs in this build (`Unsupported` or `Fault::NotPublished`).
         pub(crate) fn browser_unsupported(&self) -> bool {
-            if browser_policy::local_only() {
+            if browser_policy::network_restricted() {
                 return true;
             }
             #[cfg(windows)]
@@ -579,7 +579,7 @@ mod native {
             context: browser_pane::ContextKind,
             driver: Option<browser_pane::TabDriver>,
         ) -> u64 {
-            if browser_policy::local_only() {
+            if browser_policy::network_restricted() {
                 return 0;
             }
             let agent_driven = driver.is_some();
@@ -792,7 +792,7 @@ mod native {
         }
 
         pub fn start_browser_install(&mut self) {
-            if !browser_policy::local_only() {
+            if !browser_policy::network_restricted() {
                 self.workspace_panes.browser.host.start_install();
             }
         }

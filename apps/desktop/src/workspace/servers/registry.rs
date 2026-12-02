@@ -36,7 +36,7 @@ pub fn list(s: &App) -> Vec<Entry> {
         own_http = own_http.with_password(auth);
     }
     let mut out = vec![Entry { conn: ServerConn::Sidecar { http: own_http, display_name: None, label: None }, name: String::new() }];
-    if own.is_none() {
+    if own.is_none() || browser_policy::network_restricted() {
         return out;
     }
     for x in crate::servers::list() {
