@@ -5,6 +5,7 @@
 pub mod about;
 pub mod appearance;
 pub mod console_link;
+pub(crate) mod custom_provider;
 pub mod experimental;
 pub mod extensions;
 pub mod general;
@@ -176,6 +177,7 @@ pub struct State {
     pub extensions: extensions::State,
     /// The Connected row whose account menu, options or rename field is open on Providers.
     pub accounts: providers::Accounts,
+    pub(crate) custom_provider: custom_provider::State,
     /// Settings search in the rail (`search.rs`).
     pub find: crate::search::Find,
     /// Appearance's three font fields, as typed.
@@ -203,6 +205,7 @@ impl State {
     pub fn blur_fields(&mut self) {
         self.search.focused = false;
         self.accounts.blur();
+        self.custom_provider.blur();
         self.find.query.focused = false;
         self.fonts.blur();
         self.shortcuts.filter.focused = false;

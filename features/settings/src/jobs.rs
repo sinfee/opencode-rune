@@ -12,6 +12,7 @@ use rune::Tx;
 use serde_json::{Value, json};
 
 use crate::host::SettingsHost;
+use crate::pages::custom_provider;
 use crate::pages::extensions;
 use crate::pages::plugin_update;
 use crate::pages::project::Field as ProjectField;
@@ -31,6 +32,7 @@ pub enum SettingsJob {
 /// Off-thread server work executed by [`execute_request`].
 #[derive(Clone, Debug)]
 pub enum SettingsRequest {
+    SaveCustomProvider(custom_provider::SaveRequest),
     LoadExtensions {
         server: ServerKey,
         active_dir: Option<String>,
@@ -129,6 +131,7 @@ pub enum PluginUpdateResult {
 /// Result of a [`SettingsRequest`], applied on the UI thread by [`apply_reply`].
 #[derive(Clone, Debug)]
 pub enum SettingsReply {
+    CustomProviderSaved(custom_provider::SaveReply),
     ExtensionsLoaded {
         server: ServerKey,
         plugins: Result<Vec<PluginInfo>, ()>,
@@ -241,6 +244,7 @@ fn load_console_sources(srv: &Server, active_dir: Option<&str>) -> Result<Vec<Co
 /// Executes a [`SettingsRequest`] off the UI thread against `srv`.
 pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply {
     match request {
+        SettingsRequest::SaveCustomProvider(request) => SettingsReply::CustomProviderSaved(custom_provider::save(srv, request)),
         SettingsRequest::LoadExtensions { server, active_dir } => {
             let plugins = load_plugins(srv, None);
             // 503 until the server's plugins load; a list that still fails keeps the last one.
@@ -413,6 +417,7 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
 /// Applies a completed [`SettingsReply`] back onto `host` on the UI thread.
 pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut Tx) {
     match reply {
+        SettingsReply::CustomProviderSaved(reply) => custom_provider::apply_reply(host, reply, tx),
         SettingsReply::ExtensionsLoaded { server, plugins, skills, sources } => {
             tx.instant();
             if host.settings_pages().extensions.server != server {

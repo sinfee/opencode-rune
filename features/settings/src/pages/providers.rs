@@ -277,6 +277,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .w_full()
         .gap(32.0)
         .mt(8.0)
+        .child(super::custom_provider::view(s, p))
         .child(section(p, "connected-providers-section", Some(t!("settings.providers.section.connected")), connected_list))
         .child(
             col()

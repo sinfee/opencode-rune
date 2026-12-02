@@ -3580,6 +3580,7 @@ dependencies = [
  "rune-kit",
  "rune-theme-opencode",
  "serde_json",
+ "url",
 ]
 
 [[package]]
