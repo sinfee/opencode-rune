@@ -217,15 +217,35 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
         .or_else(|| servers.first())
         .cloned()
         .unwrap_or_else(pages::servers::inventory::fallback_own);
-    let proto = s.settings().navigation_prototype();
+    let new_nav = s.settings().new_navigation_enabled();
+    let proto = !new_nav && s.settings().navigation_prototype();
     for (page, target, title, section, description, keywords) in ROWS {
-        if *page == Page::Servers && !selected.availability.can_index() {
+        if matches!(page, Page::Servers | Page::Models) && !selected.availability.can_index() {
             continue;
         }
-        if proto && *target == "settings-tab-layout" {
+        if (proto || new_nav) && *target == "settings-tab-layout" {
             continue;
         }
         add(page.clone(), target, *title, *section, *description, keywords);
+    }
+    if crate::new_navigation::available() {
+        add(
+            Page::Experimental,
+            "settings-new-navigation",
+            key!("navigation.experiment.title"),
+            None,
+            Some(key!("navigation.experiment.description")),
+            "new navigation sidebar tabs sessions experiment",
+        );
+    }
+    if new_nav {
+        add(Page::General, "settings-navigation-mode", key!("navigation.setting.mode.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.mode.description")), "tabs sessions navigation sidebar");
+        if s.settings().new_navigation.mode == crate::new_navigation::NavMode::Tabs {
+            add(Page::General, "settings-navigation-tab-position", key!("navigation.setting.tabPosition.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.tabPosition.description")), "top side tabs position");
+        } else {
+            add(Page::General, "settings-navigation-group-by", key!("navigation.setting.groupBy.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.groupBy.description")), "group status project server manual");
+            add(Page::General, "settings-navigation-row-details", key!("navigation.setting.rowDetails.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.rowDetails.description")), "compact detailed row details");
+        }
     }
     if proto {
         add(
@@ -391,6 +411,7 @@ const ROWS: &[Row] = &[
     (Page::Experimental, "settings-question-composer", key!("settings.experimental.row.questionComposer.title"), None, Some(key!("settings.experimental.row.questionComposer.description")), "question answers composer dock redesign"),
     (Page::Experimental, "settings-new-code-mode-timeline", key!("settings.experimental.row.newCodeModeTimeline.title"), None, Some(key!("settings.experimental.row.newCodeModeTimeline.description")), "new code mode timeline flatten execute scripts tools"),
     (Page::Experimental, "settings-smooth-timeline", key!("rune.settings.experimental.row.smoothTimeline.title"), None, Some(key!("rune.settings.experimental.row.smoothTimeline.description")), "motion animation pending working queue steer tray delivery"),
+    (Page::Experimental, "settings-readability", key!("rune.settings.experimental.row.readability.title"), None, Some(key!("rune.settings.experimental.row.readability.description")), "readability contrast line width measure typography halation font"),
     (Page::Experimental, "settings-sidebar-organize", key!("settings.experimental.row.sidebarOrganize.title"), None, Some(key!("settings.experimental.row.sidebarOrganize.description")), "vertical side tabs projects recents organize sidebar"),
     (Page::Appearance, "settings-color-scheme", key!("settings.general.row.colorScheme.title"), None, None, "dark mode light mode system"),
     (Page::Appearance, "settings-theme", key!("settings.general.row.theme.title"), None, None, ""),
@@ -409,6 +430,7 @@ const ROWS: &[Row] = &[
     (Page::Notifications, "settings-sounds-questions", key!("settings.general.sounds.questions.title"), SOUNDS, Some(key!("settings.general.sounds.questions.description")), "sound audio questions mcp elicitation input"),
     (Page::Notifications, "settings-sounds-errors", key!("settings.general.sounds.errors.title"), SOUNDS, Some(key!("settings.general.sounds.errors.description")), "sound audio errors"),
     (Page::Notifications, "settings-sounds-interface", key!("settings.general.sounds.interface.title"), SOUNDS, Some(key!("settings.general.sounds.interface.description")), "sound audio interface effects wordmark logo"),
+    (Page::Models, "settings-title-model", key!("settings.models.titleModel.title"), None, Some(key!("settings.models.titleModel.description")), "title name thread regenerate ai model automatic small"),
     (Page::Servers, "settings-shell", key!("settings.general.row.shell.title"), None, Some(key!("settings.general.row.shell.description")), "bash zsh powershell"),
 ];
 

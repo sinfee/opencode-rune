@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::{App, Route, Source, pickers, servers};
 
 pub mod incoming;
+mod invalidate;
 pub mod stream;
 mod text_block;
 
@@ -278,14 +279,15 @@ impl App {
             let smooth = session_view::TimelineHost::smooth_timeline(self);
             let item = &e.data["item"];
             let queue_open = e.done.inbox && !e.done.transcript && ((ty == "session.inbox.enqueued" && item["type"] == "user" && item["delivery"] == "queue") || (ty == "session.inbox.delivery.changed" && e.data["delivery"] == "queue"));
+            let steer_open = e.done.inbox && !e.done.transcript && ((ty == "session.inbox.enqueued" && item["type"] == "user" && item["delivery"] == "steer") || (ty == "session.inbox.delivery.changed" && e.data["delivery"] == "steer"));
             let animate = smooth
                 && (queue_open
+                    || steer_open
                     || e.done.queued_delivery
                     // A delivered steer's Pending fades as its prompt lands.
                     || e.done.steer_delivery
-                    || (ty == "session.text.delta" && e.done.transcript && self.opens_text_block(id, &e.data))
                     || (e.done.transcript
-                        && matches!(ty, "session.tool.input.started" | "session.tool.called" | "session.tool.success" | "session.tool.error")));
+                        && matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.reasoning.started" | "session.reasoning.ended" | "session.tool.input.started" | "session.tool.called" | "session.tool.success" | "session.tool.error")));
             if animate {
                 tx.animated();
             }
@@ -296,10 +298,14 @@ impl App {
                 tx.unclipped_flights();
             }
             // A queued delivery launches out of the tray into its new bubble while the tray
-            // collapses smoothly in lockstep with the timeline.
-            let from = if smooth && e.done.queued_delivery {
+            // collapses smoothly in lockstep with the timeline (only when pinned at the tail so a
+            // scrolled-up timeline never flies a bubble downward over the composer).
+            let at_end = e.data["sessionID"].as_str().is_some_and(|sid| self.timeline_fx.ends.at_end(sid));
+            let from = if smooth && e.done.queued_delivery && at_end {
                 if let Some(qid) = e.data["inboxID"].as_str() {
-                    tx.launch(format!("queued-{qid}"), format!("u-{qid}/bubble"));
+                    tx.motion(opencode_ui::roll::SLIDE);
+                    let gate = session_view::TimelineHost::working_state(self).fades.pending_gate.clone();
+                    tx.launch_gated(format!("queued-{qid}"), format!("u-{qid}/bubble"), gate);
                 }
                 e.data["inboxID"].as_str().map(|id| format!("u-{id}"))
             } else {
@@ -312,7 +318,7 @@ impl App {
                 *self.kernel.slots.get_mut(&TAIL_CHANGE) = TailChange::Live { route, from };
             }
         }
-        self.react(e)
+        self.react_with(e, Some(tx))
     }
 
     fn showing_here(&self, sid: &str) -> bool {
@@ -552,6 +558,10 @@ impl App {
     /// An event the server's copy took, in this window: what it shows and does. True when its
     /// view changed.
     pub(crate) fn react(&mut self, e: &StreamEvent) -> bool {
+        self.react_with(e, None)
+    }
+
+    fn react_with(&mut self, e: &StreamEvent, tx: Option<&mut Tx>) -> bool {
         let (ty, data, done) = (e.ty.as_str(), &e.data, &e.done);
         let sid = data["sessionID"].as_str().unwrap_or("").to_owned();
         if matches!(*self.source, Source::Fixture) { self.fixture_run.served.record(ty, data); }
@@ -631,54 +641,7 @@ impl App {
             let active_server = crate::servers::runtime::active(self).clone();
             crate::surfaces::browser::rpc::on_session_lifecycle(self, &active_server, ty, &sid);
         }
-        if let Some(list) = match ty {
-            "provider.updated" => Some(crate::connect::PickerList::Providers),
-            "model.updated" => Some(crate::connect::PickerList::Models),
-            "config.updated" => Some(crate::connect::PickerList::Config),
-            _ => None,
-        } {
-            // Only react to global updates or updates for the active/default location, and
-            // coalesce bursts per single resource (`packages/app/src/runtime/server/sync.tsx:163`,
-            // `packages/client/src/solid/data.ts:346-356,1460-1528`).
-            let loc = data["eventLocation"]["directory"].as_str();
-            let active_dir = match &*self.route {
-                Route::Session { id, .. } => self.session(id).map(|i| i.directory.as_str()),
-                Route::Draft(_) => Some(self.draft_dir()),
-                Route::Home | Route::Automations => None,
-            };
-            if loc.is_none() || loc == crate::start_location::server_directory(self) || loc == active_dir {
-                let now = *self.clock;
-                crate::connect::picker_reads::schedule(self, list, now);
-            }
-        }
-        if ty == "command.updated" {
-            // Refresh composer slash commands on both location-scoped and locationless deferred
-            // plugin registrations (`packages/client/src/solid/data.ts:1522-1540`, `opencode#66813`).
-            let loc = data["eventLocation"]["directory"].as_str();
-            self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.invalidate(loc);
-            changed = true;
-        }
-        if ty == "skill.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(loc);
-            crate::settings::pages::extensions::on_skill_updated(self);
-            crate::settings::pages::project_extensions::on_updated(self, loc);
-            changed = true;
-        }
-        if ty == "agent.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            let now = *self.clock;
-            let server_dir = crate::start_location::server_directory(self).map(str::to_owned);
-            if crate::connect::picker_reads::on_agent_updated(self, loc, server_dir.as_deref(), now) {
-                changed = true;
-            }
-            self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(loc);
-        }
-        if ty == "config.updated" {
-            let loc = data["eventLocation"]["directory"].as_str();
-            crate::settings::pages::extensions::on_config_updated(self);
-            crate::settings::pages::project_extensions::on_updated(self, loc);
-        }
+        changed |= self.invalidate_catalogs_on_event(ty, data, tx);
         changed |= crate::session::meta::flags::on_sse_event(self, ty, data);
         if done.project { self.list_unlisted_worktrees(); }
         if done.project || done.renamed {

@@ -138,6 +138,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::new_worktree::WorkspaceToolsFeature);
     b.with_feature(&crate::tabs::groups::TabGroupsFeature);
     b.with_feature(&crate::tabs::sections::SidebarSectionsFeature);
+    b.with_feature(&crate::shell::navigation::NewNavigationFeature);
     b.with_feature(&crate::plugin_host::PluginHostFeature);
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.pickers")
@@ -278,6 +279,8 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::plugin_host::native::embeds::EMBEDS)
         .register_slot(&crate::plugin_host::aux_windows::AUX_MANAGER)
         .register_slot(&crate::plugin_host::aux_windows::AUX_HOST);
+    #[cfg(feature = "stories")]
+    b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();
     crate::shortcuts::validate(&kernel.commands);
     kernel
@@ -476,7 +479,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
 
     // ── Phase 2: Derive ──────────────────────────────────────────────────────────────────────────
     b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| {
-        crate::working::sync(s, tx)
+        let changed = crate::working::sync(s, tx);
+        if changed && let Some(sid) = s.active_session_id().map(str::to_owned) {
+            s.tail_moves(&sid);
+        }
+        changed
     });
     b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
         let asked = s.take_asked_dock_face();
@@ -494,7 +501,14 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("disclosure.poll");
     b.schedule(stage::DERIVE_TIMELINE, "line_reveal.poll", |s, now, tx| {
-        crate::line_reveal::poll(s, now, tx)
+        let changed = crate::line_reveal::poll(s, now, tx);
+        if changed && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned) {
+            s.tail_moves(&sid);
+            if session_view::TimelineHost::smooth_timeline(s) {
+                tx.animated();
+            }
+        }
+        changed
     });
     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);

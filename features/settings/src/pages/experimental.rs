@@ -26,8 +26,30 @@ fn toggle_smooth_timeline(s: &mut dyn SettingsHost) {
     change_settings(s, |x| x.smooth_timeline = Some(!x.smooth_timeline()));
 }
 
+fn toggle_readability(s: &mut dyn SettingsHost) {
+    change_settings(s, |x| x.readability = Some(!x.readability()));
+}
+
 fn toggle_new_code_mode_timeline(s: &mut dyn SettingsHost) {
     change_settings(s, |x| x.new_code_mode_timeline = Some(!x.new_code_mode_timeline()));
+}
+
+fn toggle_new_navigation(s: &mut dyn SettingsHost, tx: &mut Tx) {
+    let enable = !s.settings().new_navigation.enabled;
+    change_settings(s, |x| {
+        if enable && !x.new_navigation.seeded {
+            x.new_navigation = crate::new_navigation::seed(
+                x.tab_layout,
+                x.sidebar_organize,
+                x.navigation,
+                x.tab_grouping,
+                &x.new_navigation,
+            );
+        } else {
+            x.new_navigation.enabled = enable;
+        }
+    });
+    s.sync_tab_layout(tx);
 }
 
 fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
@@ -37,7 +59,23 @@ fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
 
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let st = s.settings();
-    let mut rows = vec![
+    let new_nav_on = st.new_navigation_enabled();
+    let mut rows = Vec::new();
+    if crate::new_navigation::available() {
+        rows.push((
+            "settings-new-navigation",
+            setting(
+                p,
+                "settings-new-navigation",
+                t!("navigation.experiment.title"),
+                t!("navigation.experiment.description"),
+                switch(p, "new-navigation-switch", st.new_navigation.enabled)
+                    .on_press_tx(|s: &mut H, tx: &mut Tx| toggle_new_navigation(s, tx)),
+            ),
+        ));
+    }
+    if !new_nav_on {
+        rows.extend([
         (
             "settings-tab-groups",
             setting(
@@ -68,6 +106,9 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 organize(s, p),
             ),
         ),
+        ]);
+    }
+    rows.extend([
         (
             "settings-question-composer",
             setting(
@@ -98,7 +139,17 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 switch(p, "smooth-timeline-switch", st.smooth_timeline()).on_press(|s: &mut H| toggle_smooth_timeline(s)),
             ),
         ),
-    ];
+        (
+            "settings-readability",
+            setting(
+                p,
+                "settings-readability",
+                t!("rune.settings.experimental.row.readability.title"),
+                t!("rune.settings.experimental.row.readability.description"),
+                switch(p, "readability-switch", st.readability()).on_press(|s: &mut H| toggle_readability(s)),
+            ),
+        ),
+    ]);
     if !crate::question_composer_available() {
         rows.retain(|(id, _)| *id != "settings-question-composer");
     }

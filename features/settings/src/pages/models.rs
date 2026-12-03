@@ -9,7 +9,8 @@ use opencode_i18n::t;
 use opencode_ui::focus::FocusExt;
 use opencode_ui::popup::{self, Item, Menu, MenuButton as _, PopupHost};
 use opencode_ui::widgets::{self, badge};
-use rune::{Align, Color, El, Tx, col, el, icon, row, rule, text};
+use opencode_ui::model_paint::Event as PaintEvent;
+use rune::{Align, Color, Cursor, Drag, El, Phase, PointerButton, Tx, col, el, icon, row, rule, text};
 use rune_kit::Switch;
 use rune_theme_opencode::icons as ic;
 use serde_json::{Value, json};
@@ -190,7 +191,7 @@ fn server(s: &dyn SettingsHost) -> Option<String> {
 }
 
 // `packages/app/src/providers/catalog/order.ts` (`opencode#66736`).
-const POPULAR: [&str; 10] = ["opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
+pub(super) const POPULAR: [&str; 10] = ["opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
 
 /// The models the search finds, each provider's together by name, the providers in Desktop's
 /// order: the popular ones first, then by name.
@@ -224,8 +225,59 @@ fn toggle_provider_fold(s: &mut dyn SettingsHost, provider: &str, tx: &mut Tx) {
 }
 
 fn toggle_model_visibility(s: &mut dyn SettingsHost, key: &str, visible: bool, tx: &mut Tx) {
+    if consume_paint_click(s) {
+        return;
+    }
     tx.instant();
     s.set_model_visibility(key, visible);
+}
+
+fn consume_paint_click(s: &mut dyn SettingsHost) -> bool {
+    let paint = &mut s.settings_pages_mut().models_paint;
+    if !paint.suppresses_click() {
+        return false;
+    }
+    let _ = paint.step(PaintEvent::ClickConsumed);
+    true
+}
+
+fn paint_model_drag(s: &mut dyn SettingsHost, key: &str, shown: bool, d: &Drag, tx: &mut Tx) {
+    let effect = match d.phase {
+        Phase::Down => {
+            let mouse = tx.button() == PointerButton::Primary && !opencode_ui::style::touch_controls();
+            if !mouse {
+                let _ = s.settings_pages_mut().models_paint.step(PaintEvent::PointerIgnored);
+                return tx.live_only();
+            }
+            s.settings_pages_mut().models_paint.step(PaintEvent::RowPressed { key, visible: shown })
+        }
+        Phase::Move => {
+            if !s.settings_pages().models_paint.painting() {
+                return tx.live_only();
+            }
+            let Some(hit) = s.settings_pages().models_paint.hit(d.window_point()) else { return tx.live_only() };
+            s.settings_pages_mut().models_paint.step(PaintEvent::RowEntered { key: &hit })
+        }
+        Phase::Up => {
+            if !s.settings_pages().models_paint.painting() {
+                return tx.live_only();
+            }
+            let ev = if d.cancelled() { PaintEvent::PointerCancelled } else { PaintEvent::PointerReleased };
+            let _ = s.settings_pages_mut().models_paint.step(ev);
+            return tx.live_only();
+        }
+    };
+    if let Some(eff) = effect {
+        let cur = s.models().iter().find(|m| m.key == eff.key).map(|m| s.model_visible(m));
+        if cur != Some(eff.visible) {
+            tx.instant();
+            s.set_model_visibility(&eff.key, eff.visible);
+        } else {
+            tx.live_only();
+        }
+    } else {
+        tx.live_only();
+    }
 }
 
 fn set_provider_visibility(s: &mut dyn SettingsHost, provider: &str, visible: bool, free: bool, tx: &mut Tx) {
@@ -249,6 +301,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .key("settings-models")
         .w_full()
         .gap(12.0)
+        .child(super::models_title::section(s, p))
         .child(super::custom_provider::view(s, p));
     if split.groups.is_empty() && split.free.is_none() {
         let status = if searching {
@@ -311,6 +364,8 @@ fn section_header_trigger<H: SettingsHost + 'static>(
         .role("button")
         .label(title)
         .expanded(open)
+        .shrink()
+        .min_w(0.0)
         .h(28.0)
         .pt(4.0)
         .pr(8.0)
@@ -427,34 +482,7 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
     } else {
         trigger.on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_provider_fold(s, &fold, tx))
     };
-    let provider_for_menu = provider.to_owned();
-    let anchor_click = anchor.clone();
-    let dots = el()
-        .key(anchor.clone())
-        .role("button")
-        .label_static(t!("common.moreOptions"))
-        .expanded(menu_open)
-        .size(24.0, 24.0)
-        .radius(4.0)
-        .center()
-        .focus_default(p)
-        .fill(if menu_open { p.pressed } else { Color::TRANSPARENT })
-        .hover(if menu_open { p.pressed } else { p.hover })
-        .press(p.pressed)
-        .menu_button(anchor, move |s: &mut H, tx: &mut Tx| {
-            let menu = Menu::new(t!("common.moreOptions"))
-                .align(Align::End)
-                .gap(4.0)
-                .item(Item::new("enable", t!("settings.models.enableAll")))
-                .item(Item::new("disable", t!("settings.models.disableAll")));
-            let pid = provider_for_menu.clone();
-            popup::open(s, menu, anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
-                Some("enable") => set_provider_visibility(s, &pid, true, false, tx),
-                Some("disable") => set_provider_visibility(s, &pid, false, false, tx),
-                _ => {}
-            });
-        })
-        .child(icon(&ic::OUTLINE_DOTS, 16.0).color(p.icon_muted));
+    let dots = provider_visibility_menu(s, p, anchor, provider, false);
     let header = row()
         .key("header")
         .w_full()
@@ -486,8 +514,48 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
     card
 }
 
-/// A direct provider's section: its header folds it; its models in a catalog list with their switches.
-fn group<H: SettingsHost + 'static>(s: &H, p: &Pal, category: &str, models: &[&Model], free: bool, open: bool, searching: bool) -> El {
+/// Provider header `⋯` menu offering bulk Enable all / Disable all models
+/// (`ProviderVisibilityMenu`, `provider-group.tsx:250-271`, `opencode#67756`).
+fn provider_visibility_menu<H: SettingsHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    anchor: String,
+    provider: &str,
+    free: bool,
+) -> El {
+    let menu_open = s.popup().open_at(&anchor);
+    let provider_for_menu = provider.to_owned();
+    let anchor_click = anchor.clone();
+    el().key(anchor.clone())
+        .role("button")
+        .label_static(t!("common.moreOptions"))
+        .expanded(menu_open)
+        .size(24.0, 24.0)
+        .radius(4.0)
+        .center()
+        .focus_default(p)
+        .fill(if menu_open { p.pressed } else { Color::TRANSPARENT })
+        .hover(if menu_open { p.pressed } else { p.hover })
+        .press(p.pressed)
+        .menu_button(anchor, move |s: &mut H, tx: &mut Tx| {
+            let menu = Menu::new(t!("common.moreOptions"))
+                .align(Align::End)
+                .gap(4.0)
+                .item(Item::new("enable", t!("settings.models.enableAll")))
+                .item(Item::new("disable", t!("settings.models.disableAll")));
+            let pid = provider_for_menu.clone();
+            popup::open(s, menu, anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
+                Some("enable") => set_provider_visibility(s, &pid, true, free, tx),
+                Some("disable") => set_provider_visibility(s, &pid, false, free, tx),
+                _ => {}
+            });
+        })
+        .child(icon(&ic::OUTLINE_DOTS, 16.0).color(p.icon_muted))
+}
+
+/// A direct provider's section: its header folds it and offers the bulk visibility menu; its models
+/// sit in a catalog list with their switches (`provider-group.tsx`, `opencode#67756`).
+fn group<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, category: &str, models: &[&Model], free: bool, open: bool, searching: bool) -> El {
     let provider_id = models.first().map_or(category, |m| m.provider.as_str());
     // Free models sit in their own section labeled "OpenCode Free"; paid providers keep their own name (`provider-group.tsx:106-107`).
     let name = if free {
@@ -496,12 +564,23 @@ fn group<H: SettingsHost + 'static>(s: &H, p: &Pal, category: &str, models: &[&M
         models.first().map_or_else(|| category.to_owned(), |m| m.group.clone())
     };
     let trigger = section_header_trigger::<H>(p, &format!("settings-models-trigger-{category}"), category.to_owned(), widgets::provider_mark(provider_id, p.icon), name, None, open, searching);
+    let dots = provider_visibility_menu(s, p, format!("settings-models-group-menu-{category}"), provider_id, free);
     let mut section = col()
         .key(format!("settings-models-provider-{category}"))
         .w_full()
         .gap(12.0)
         .pb(if open { 12.0 } else { 0.0 })
-        .child(row().key("settings-models-group-header").w_full().h(28.0).center_y().child(trigger));
+        .child(
+            row()
+                .key("settings-models-group-header")
+                .w_full()
+                .h(28.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(trigger)
+                .child(dots),
+        );
     if open {
         let rows = models.iter().map(|m| model_row(s, p, m)).collect();
         section = section.child(catalog(p, "settings-models-list", rows));
@@ -512,12 +591,22 @@ fn group<H: SettingsHost + 'static>(s: &H, p: &Pal, category: &str, models: &[&M
 fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
     let shown = s.model_visible(m);
     let key = m.key.clone();
+    let press_key = key.clone();
+    let layout_key = key.clone();
+    let drag_key = key.clone();
     row()
         .key(format!("settings-model-{}", m.key))
         .w_full()
         .py(16.0)
         .gap(16.0)
         .center_y()
+        .cursor(Cursor::Pointer)
+        .on_layout_tx(move |s: &mut H, rect, tx: &mut Tx| {
+            s.settings_pages().models_paint.record_rect(&layout_key, rect);
+            tx.live_only();
+        })
+        .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| paint_model_drag(s, &drag_key, shown, d, tx))
+        .on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_model_visibility(s, &press_key, !shown, tx))
         .child(text(m.name.clone()).font(NAME_REGULAR).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().help_when_truncated(m.name.clone()).help_above())
         .child(
             Switch::new(shown)

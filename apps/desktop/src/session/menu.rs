@@ -186,6 +186,10 @@ impl SessionMenuHost for App {
         crate::status_toast::fail(self, title, description);
     }
 
+    fn toast_say(&mut self, title: &str, description: &str) {
+        crate::status_toast::say(self, title, description);
+    }
+
     fn toast_succeed(&mut self, title: &str, description: &str) {
         crate::status_toast::succeed(self, title, description);
     }
@@ -251,10 +255,30 @@ impl SessionMenuHost for App {
     }
 
     fn tab_menu_extra(&self, uid: &str) -> Vec<crate::session_menu::Line> {
+        if self.settings.new_navigation_enabled() {
+            let mut out = crate::shell::navigation::groups::tab_menu_lines(self, uid);
+            if let Some(t) = self.tab(uid)
+                && !t.is_draft()
+            {
+                let mut lead = crate::tabs::pins::menu_lines(self, &t.server, &t.id);
+                lead.extend(out);
+                out = lead;
+            }
+            return out;
+        }
         crate::tabs::groups::tab_menu(self, uid)
     }
 
     fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, _tx: &mut Tx) -> bool {
+        if self.settings.new_navigation_enabled() {
+            if let Some(t) = self.tab(uid)
+                && !t.is_draft()
+                && crate::tabs::pins::run_menu(self, &t.server.clone(), &t.id.clone(), menu_id)
+            {
+                return true;
+            }
+            return crate::shell::navigation::groups::run_tab_menu(self, uid, menu_id);
+        }
         crate::tabs::groups::run_tab_menu(self, uid, menu_id)
     }
 
@@ -437,7 +461,10 @@ impl Feature<App> for SessionMenuFeature {
                 generate_title::set_title(s, &id, words);
             })
             .bind_id(Bind::Rename.id())
-            .when(App::in_root_session),
+            .when(|s| {
+                let menus = s.kernel.slots.get(&MENUS);
+                s.open_root_session().is_some_and(|id| menus.renaming().is_none() && !menus.generating(crate::servers::runtime::active(s), &id))
+            }),
         );
         builder.add_command(
             CommandEntry::<App>::from_key(
