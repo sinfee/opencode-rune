@@ -17,7 +17,7 @@ pub struct Line {
     pub plugin: String,
     pub level: LogLevel,
     pub message: String,
-    /// `file.js:line` from the message, if it names one.
+    /// `file.js:line` or `file.ts:line` from the message, if it names one.
     pub at: Option<(String, u32)>,
     pub count: u32,
 }
@@ -27,8 +27,27 @@ thread_local! {
     static VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const TRUNCATED_SUFFIX: &str = "
+… (truncated)";
+
+fn cap_message(message: &str) -> std::borrow::Cow<'_, str> {
+    if message.len() <= MAX_MESSAGE_BYTES {
+        return std::borrow::Cow::Borrowed(message);
+    }
+    let mut end = MAX_MESSAGE_BYTES;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut capped = String::with_capacity(end + TRUNCATED_SUFFIX.len());
+    capped.push_str(&message[..end]);
+    capped.push_str(TRUNCATED_SUFFIX);
+    std::borrow::Cow::Owned(capped)
+}
+
 /// Adds a line from plugin `plugin`; a repeat of the last line counts up.
 pub fn push(plugin: &str, level: LogLevel, message: &str) {
+    let message = cap_message(message);
     if level != LogLevel::Info {
         crate::tasks::log(format!("plugin {plugin}: {message}"));
     }
@@ -36,7 +55,7 @@ pub fn push(plugin: &str, level: LogLevel, message: &str) {
         if let Some(last) = lines.back_mut()
             && last.plugin == plugin
             && last.level == level
-            && last.message == message
+            && last.message == message.as_ref()
         {
             last.count += 1;
             return;
@@ -44,11 +63,12 @@ pub fn push(plugin: &str, level: LogLevel, message: &str) {
         if lines.len() == 500 {
             lines.pop_front();
         }
+        let at = location(&message);
         lines.push_back(Line {
             plugin: plugin.to_owned(),
             level,
-            message: message.to_owned(),
-            at: location(message),
+            message: message.into_owned(),
+            at,
             count: 1,
         });
     });
@@ -84,9 +104,35 @@ pub fn clear() {
     VERSION.set(VERSION.get() + 1);
 }
 
-/// The first `name.js:line` in a message.
+/// Returns all buffered lines emitted by `plugin`, oldest first.
+pub fn lines_for(plugin: &str) -> Vec<Line> {
+    LINES.with_borrow(|lines| {
+        lines
+            .iter()
+            .filter(|l| l.plugin == plugin)
+            .cloned()
+            .collect()
+    })
+}
+
+/// Removes all buffered lines emitted by `plugin`.
+pub fn clear_for(plugin: &str) {
+    let removed = LINES.with_borrow_mut(|lines| {
+        let before = lines.len();
+        lines.retain(|l| l.plugin != plugin);
+        lines.len() != before
+    });
+    if removed {
+        VERSION.set(VERSION.get() + 1);
+    }
+}
+
+/// The first `name.js:line` or `name.ts:line` in a message.
 fn location(message: &str) -> Option<(String, u32)> {
-    let at = message.find(".js:")?;
+    let at = [message.find(".js:"), message.find(".ts:")]
+        .into_iter()
+        .flatten()
+        .min()?;
     let start = message[..at]
         .rfind(|c: char| c.is_whitespace() || c == '[' || c == '"' || c == '@' || c == '(')
         .map_or(0, |i| i + 1);
@@ -149,9 +195,8 @@ pub fn lines_with_href(mut source_href: impl FnMut(&str, &str, u32) -> Option<St
 /// Runs `source` in `script`'s VM under its watchdog: as an expression first (`return (<source>)`),
 /// else as a statement block. Call inside the host's execution context if bindings read host state.
 pub fn eval_script(script: &Script, source: &str) -> Result<String, String> {
-    let src = source.to_owned();
     let f = script
-        .with_ctx(move |ctx| compile(ctx, &src))
+        .with_ctx(|ctx| compile(ctx, source))
         .ok_or_else(|| "the plugin has no VM".to_owned())??;
     script
         .eval_fn_with(&f, |_| Vec::new(), show)
@@ -189,7 +234,7 @@ pub fn show(ctx: &mut HostCtx<'_>, val: Val) -> String {
         return "null".to_owned();
     }
     if val.is_str() {
-        return format!("{:?}", ctx.to_string_lossy(val).unwrap_or_default());
+        return format!("{:?}", ctx.as_str(val).unwrap_or_default());
     }
     if let Some(bytes) = ctx.as_bytes(val) {
         return format!("Uint8Array({})", bytes.len());

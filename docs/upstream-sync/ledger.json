@@ -2,25 +2,25 @@
   "generated_at": "2026-12-03",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "1a8580d778bd8ebadd12a66ee0c36790b87ebadb",
+  "upstream_head": "d540cd6159912f39275801bcf3750e4864934832",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "61ed2fb0e0",
-  "post_1114_commit_count": 1145,
-  "post_1114_in_ledger": 410,
-  "post_1114_skipped": 735,
+  "rune_desktop_head": "a98b3c5c94",
+  "post_1114_commit_count": 1161,
+  "post_1114_in_ledger": 414,
+  "post_1114_skipped": 747,
   "post_1114_skipped_breakdown": {
-    "test-only": 49,
+    "test-only": 50,
     "ci-bench-deps": 40,
-    "docs-site-data": 122,
+    "docs-site-data": 124,
     "tui-only": 41,
-    "cli-acp-only": 32,
-    "server-core-ai-codemode-internal": 451
+    "cli-acp-only": 38,
+    "server-core-ai-codemode-internal": 454
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 431,
+  "total_ledger_rows": 435,
   "status_counts": {
-    "have it": 317,
+    "have it": 321,
     "not applicable": 112,
     "differs on purpose": 1,
     "partly": 1,
@@ -11150,6 +11150,112 @@
       "depends_on": "none",
       "risks": "none",
       "workstream": "N/A"
+    },
+    {
+      "id": "UP-411",
+      "window": "post-1120",
+      "pr": 67733,
+      "sha": "673594b7c2",
+      "title": "feat(desktop): edit the pairing address in the Pair a device dialog",
+      "merged": "2026-12-03",
+      "packages": [
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/pairing/index.ts",
+        "packages/gui-plugins/src/pairing/machine.ts",
+        "packages/gui-plugins/src/pairing/page.tsx",
+        "packages/gui-plugins/src/pairing/remote.ts",
+        "packages/gui-plugins/src/pairing/renderer.tsx",
+        "packages/gui-plugins/src/pairing/i18n/en.ts"
+      ],
+      "summary": "Lets users edit and persist a custom HTTPS pairing address (such as Tailscale Serve) in the Pair a device dialog, fetching pairing codes directly without touching remote access, and offers Use an address when remote access fails.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "plugins/pairing/plugin.toml",
+        "plugins/pairing/machine.js",
+        "plugins/pairing/init.js",
+        "plugins/pairing/locales/en.json"
+      ],
+      "status_evidence": "PR #2258 (dev fb81fe25c9) adds the global address store, machine.js address state / address.saved / fetchAddressCode, parseAddress HTTPS validation, inline address editor in ready and failed dialog states, and English locale strings.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-412",
+      "window": "post-1120",
+      "pr": 67840,
+      "sha": "0145e023b7",
+      "title": "fix(app): keep line breaks in question dock text",
+      "merged": "2026-12-03",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/components/question-prompt.css"
+      ],
+      "summary": "Adds white-space: pre-wrap on question dock text so multi-line question text keeps explicit line breaks instead of collapsing them in HTML.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/pending.rs",
+        "crates/session-view/src/dock/question/classic.rs",
+        "crates/session-view/src/dock/question/composer.rs"
+      ],
+      "status_evidence": "[verified-hunks] Holds by construction in Rune: crates/opencode-kit/src/model/pending.rs:123-124 preserves field.title and field.description verbatim, and crates/session-view/src/dock/question/{classic.rs:75-77,composer.rs:65-66} render text_of via rune::text(...).wrap_anywhere(), which natively preserves newline line breaks without HTML whitespace collapsing.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-413",
+      "window": "post-1120",
+      "pr": 67925,
+      "sha": "390f1f3b20",
+      "title": "fix(app): add top padding to the Console no-models step",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/providers/connect/dialog.tsx"
+      ],
+      "summary": "Adds pt-2 (8 px) top padding to the ConsoleNoModels step container in the provider connect dialog.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/connect/src/steps/mod.rs"
+      ],
+      "status_evidence": "PR #2253 (dev 9e8a925a4) adds .pt(8.0) to connect-no-models in build_no_models_layout matching ConsoleNoModels pt-2.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-414",
+      "window": "post-1120",
+      "pr": 67951,
+      "sha": "08410a6f5f",
+      "title": "feat(app): move Keep side panel open below Follow-up behavior",
+      "merged": "2026-12-03",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/settings/general/general.tsx"
+      ],
+      "summary": "Moves the Keep side panel open (sharedSidePanel) switch on Settings > General from above Language to directly below Follow-up behavior.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/settings/src/pages/general.rs"
+      ],
+      "status_evidence": "PR #2287 (dev a98b3c5c94) moves settings-shared-side-panel below settings-follow-up-behavior in features/settings/src/pages/general.rs.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
     }
   ],
   "browser_security_review": {
