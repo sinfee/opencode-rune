@@ -217,7 +217,11 @@ pub(crate) fn resolve_media(app: &App, plugin: &str, src: &str) -> ResolvedMedia
     }
     let lower = src.get(..8).unwrap_or(src).to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
-        return ResolvedMedia::Url(src.to_owned());
+        return if app.plugins.allows_web_media(plugin) {
+            ResolvedMedia::Url(src.to_owned())
+        } else {
+            ResolvedMedia::Invalid("隐私模式已禁用内置插件的远程媒体。".into())
+        };
     }
     if src.starts_with("/api/") {
         if !is_safe_api_path(src) {

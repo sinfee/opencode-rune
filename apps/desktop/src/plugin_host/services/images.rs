@@ -186,7 +186,8 @@ fn load_src_scaled(app: &App, plugin: &str, src: &str, max_size: Option<u32>) ->
     let (key, source): (String, Box<dyn FnOnce() -> Option<Source>>) =
         if lower.starts_with("https://") || lower.starts_with("http://") {
             let url = src.to_owned();
-            (format!("web:{src}"), Box::new(move || Some(Source::Web(url))))
+            let allowed = app.plugins.allows_web_media(plugin);
+            (format!("web:{src}"), Box::new(move || allowed.then_some(Source::Web(url))))
         } else if lower.starts_with("data:") {
             use sha2::{Digest, Sha256};
             let url = src.to_owned();

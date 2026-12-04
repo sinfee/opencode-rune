@@ -29,7 +29,7 @@ pub fn local_only() -> bool {
     std::env::var_os("OPENCODE_RUNE_LOCAL_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
-/// 定制桌面默认限制外联。旧的本地模型入口始终保持其原有的严格限制。
+/// 定制桌面默认关闭产品后台外联。专用本地入口同时关闭用户联网功能。
 pub fn network_restricted() -> bool {
     local_only() || match std::env::var("OPENCODE_RUNE_RESTRICT_NETWORK").as_deref() {
         Ok("0") => false,

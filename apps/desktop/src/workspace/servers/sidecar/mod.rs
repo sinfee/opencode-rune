@@ -53,7 +53,7 @@ pub fn managed() -> bool {
     if crate::headless() || crate::servers::explicit_server().is_some() || crate::arg("--fixture").is_some() || crate::demo::requested() {
         return false;
     }
-    if browser_policy::network_restricted() {
+    if browser_policy::local_only() {
         return true;
     }
     let explicit_env = std::env::var_os("OPENCODE_SERVER_URL")

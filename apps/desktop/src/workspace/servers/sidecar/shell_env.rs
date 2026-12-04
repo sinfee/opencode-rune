@@ -76,7 +76,9 @@ fn apply_service_overrides(env: &mut BTreeMap<String, String>, isolated: bool) {
 
     if browser_policy::network_restricted() {
         env.insert("OPENCODE_RUNE_RESTRICT_NETWORK".into(), "1".into());
-        // 私有地址直连，避免把模型请求交给系统或环境中的 HTTP 代理。
+    }
+    if browser_policy::local_only() {
+        // 专用离线入口直连本机模型，普通模式保留用户配置的代理。
         env.retain(|key, _| !["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_USE_ENV_PROXY", "OTEL_EXPORTER_OTLP_ENDPOINT"]
             .iter().any(|name| key.eq_ignore_ascii_case(name)));
     }

@@ -113,7 +113,7 @@ pub fn ensure_started() {
     if !matches!(&*guard, State::Idle) {
         return;
     }
-    start_transition(&mut guard);
+    start_transition(&mut guard, false);
 }
 
 /// Retries downloading or starting the engine after a failure.
@@ -122,10 +122,10 @@ pub fn retry() {
     if !matches!(&*guard, State::Idle | State::Failed { .. }) {
         return;
     }
-    start_transition(&mut guard);
+    start_transition(&mut guard, true);
 }
 
-fn start_transition(guard: &mut State) {
+fn start_transition(guard: &mut State, _allow_download: bool) {
     let next_gen = match guard {
         State::Idle => 1,
         #[cfg(not(target_arch = "wasm32"))]
@@ -146,7 +146,7 @@ fn start_transition(guard: &mut State) {
         } else {
             EngineStatus::Downloading { downloaded_bytes: 0, total_bytes: None }
         };
-        match std::thread::Builder::new().name("office-engine-boot".into()).spawn(move || boot_worker(next_gen)) {
+        match std::thread::Builder::new().name("office-engine-boot".into()).spawn(move || boot_worker(next_gen, _allow_download)) {
             Ok(_) => {
                 *guard = State::Working { status: initial.clone(), generation: next_gen };
                 emit(EngineEvent::StatusChanged(initial));
@@ -161,10 +161,14 @@ fn start_transition(guard: &mut State) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn boot_worker(generation: u64) {
+fn boot_worker(generation: u64, allow_download: bool) {
     let installed = match installer::installed() {
         Some(found) => found,
-        None if browser_policy::network_restricted() => return fail_boot(generation, Fault::NotPublished),
+        None if browser_policy::local_only() => return fail_boot(generation, Fault::NotPublished),
+        // 仅当用户在组件提示中确认后才请求下载。
+        None if browser_policy::network_restricted() && !allow_download => {
+            return fail_boot(generation, Fault::DownloadConsentRequired);
+        }
         None => {
             let release = match source::latest() {
                 Ok(rel) => rel,

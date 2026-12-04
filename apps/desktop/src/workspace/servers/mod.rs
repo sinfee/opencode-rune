@@ -26,12 +26,12 @@ use crate::App;
 use crate::jobs::Apply;
 
 pub(crate) fn explicit_server() -> Option<String> {
-    crate::arg("--server").filter(|value| !browser_policy::network_restricted() ||
+    crate::arg("--server").filter(|value| !browser_policy::local_only() ||
         url::Url::parse(value).is_ok_and(|url| url.host_str().is_some_and(browser_policy::is_strict_loopback_ip)))
 }
 
 pub(crate) fn default_server() -> String {
-    if browser_policy::network_restricted() {
+    if browser_policy::local_only() {
         opencode_kit::client::DEFAULT_SERVER.to_owned()
     } else {
         opencode_kit::client::default_server()
@@ -149,7 +149,7 @@ fn save(list: &[Server]) {
 /// thread only.
 pub fn check(url: &str, password: Option<&str>, timeout: Duration) -> Health {
     use opencode_kit::servers::probe::{RequestError, info};
-    if browser_policy::network_restricted() && !url::Url::parse(url).is_ok_and(|url| {
+    if browser_policy::local_only() && !url::Url::parse(url).is_ok_and(|url| {
         url.host_str().is_some_and(browser_policy::is_strict_loopback_ip)
     }) {
         return Health::Unreachable;
@@ -164,7 +164,7 @@ pub fn check(url: &str, password: Option<&str>, timeout: Duration) -> Health {
 
 /// `servers.add`: by address, replacing the one saved there; its health is checked afresh.
 pub fn add(s: &mut App, server: machine::Saved) {
-    if browser_policy::network_restricted() {
+    if browser_policy::local_only() {
         return;
     }
     let Some(url) = pairing::normalize(&server.http.url) else { return };

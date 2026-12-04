@@ -300,7 +300,8 @@ module.exports = plugin.defineWindow((ctx) => {
     let [whatsState, startEffects] = whatsnew.init({
         version: App.Version,
         previousVersion: typeof previous.version === "string" ? previous.version : null,
-        enabled: asObject(releaseNotes.Get()).enabled !== false,
+        // 定制发行包不自动请求上游发行说明。
+        enabled: Updater.State()?.phase !== "disabled" && asObject(releaseNotes.Get()).enabled !== false,
     });
     let timer = null;
 

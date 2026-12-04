@@ -37,6 +37,11 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
     if browser_policy::network_restricted() {
         return Err("本地模型模式已禁用远程图片和图标。".into());
     }
+    get_for_plugin(url)
+}
+
+/// 调用方已根据插件来源核对联网许可，地址仍须通过图片获取的网络校验。
+pub fn get_for_plugin(url: &str) -> Result<Vec<u8>, String> {
     if !browser_policy::is_public_http_url(url) {
         return Err(format!("GET {url}: refused non-public destination"));
     }

@@ -431,15 +431,19 @@ impl Pickers {
         let find = |provider: &str, id: &str| self.models.iter().find(|m| m.provider == provider && m.id == id && connected(provider));
         let pick = |m: &Model| ModelRef { id: m.id.clone(), provider: m.provider.clone(), variant: String::new() };
         let configured = self.configured.clone().filter(|c| find(&c.provider, &c.id).is_some());
-        if browser_policy::network_restricted() {
+        if browser_policy::local_only() {
             return configured;
         }
-        configured
-            .or_else(|| self.prefs.recent.iter().find_map(|k| k.split_once(':').and_then(|(p, id)| find(p, id))).map(pick))
-            .or_else(|| match self.provider_order.is_empty() {
-                true => self.models.first().map(pick),
-                false => self.provider_order.iter().find_map(|p| self.models.iter().find(|m| m.provider == *p)).map(pick),
-            })
+        let selected = configured.or_else(|| {
+            self.prefs.recent.iter().find_map(|k| k.split_once(':').and_then(|(p, id)| find(p, id))).map(pick)
+        });
+        if browser_policy::network_restricted() {
+            return selected;
+        }
+        selected.or_else(|| match self.provider_order.is_empty() {
+            true => self.models.first().map(pick),
+            false => self.provider_order.iter().find_map(|p| self.models.iter().find(|m| m.provider == *p)).map(pick),
+        })
     }
 
     /// Reads `limit.context` from a list of models, keyed by `provider` or `providerID`.

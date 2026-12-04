@@ -367,6 +367,13 @@ impl PluginHost {
         self.list.iter().any(|p| p.half.is_builtin(id) && p.running())
     }
 
+    /// 禁止内置插件自动加载远程媒体，已获准运行的外部插件保留媒体访问。
+    pub(crate) fn allows_web_media(&self, id: &str) -> bool {
+        !browser_policy::local_only()
+            && (!browser_policy::network_restricted()
+                || self.list.iter().any(|p| &*p.half.id == id && !p.half.is_builtin(id)))
+    }
+
     /// Whether the user explicitly disabled plugin `id`.
     pub fn is_disabled(&self, id: &str) -> bool {
         self.disabled.contains(id)

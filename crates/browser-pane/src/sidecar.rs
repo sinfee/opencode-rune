@@ -120,6 +120,9 @@ impl BrowserHost {
     /// downloads beside it, quietly, for its next start. Once a run; before that page, a launch
     /// that found its engine installed asked the source nothing.
     pub(crate) fn check_for_update_once(&mut self) {
+        if browser_policy::network_restricted() {
+            return;
+        }
         let has_tabs = !self.tabs.is_empty();
         if !self.update_check.is_pending() || !has_tabs {
             return;
