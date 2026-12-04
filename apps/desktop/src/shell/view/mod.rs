@@ -74,6 +74,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     crate::themes::set_raised_contrast(cx.system_increased_contrast());
     let dilated = matches!(s.settings.text_renderer.mode(), Some(rune::FontSmoothing::On | rune::FontSmoothing::Windfoil));
     opencode_ui::readability::set_frame(s.settings.readability(), dilated);
+    opencode_ui::readability::set_justified(s.settings.justified_text());
     s.appearance_state.motion.note_system(cx.system_reduced_motion());
     let p = pal(s.dark(cx));
     // Pages draw in the app's scheme, as Desktop's follow its `nativeTheme.themeSource`.
@@ -251,6 +252,7 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         *s.sidebar_open,
         s.can_tear(),
         crate::tab_hints::shown(s),
+        crate::keymap::overrides::version(),
         crate::plugin_host::surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["titlebar:"]),
     );

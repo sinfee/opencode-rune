@@ -34,7 +34,7 @@ pub(crate) struct TranscriptEdits {
 }
 
 impl TranscriptEdits {
-    fn get_mut<'a>(&mut self, map: &'a mut rune::Tracked<HashMap<String, Transcript>>, id: &str) -> Option<&'a mut Transcript> {
+    pub(crate) fn get_mut<'a>(&mut self, map: &'a mut rune::Tracked<HashMap<String, Transcript>>, id: &str) -> Option<&'a mut Transcript> {
         let cell = rune::Tracked::id(map);
         let before = rune::Tracked::version(map);
         let rows = &mut **map;
@@ -50,7 +50,7 @@ impl TranscriptEdits {
     }
 
     /// The write just made changed messages from `at` on, as far as anyone can tell.
-    fn touched(&mut self, at: usize) {
+    pub(crate) fn touched(&mut self, at: usize) {
         self.low = self.low.min(at);
     }
 
@@ -275,7 +275,10 @@ impl App {
         {
             // Opt Smooth timeline commits into motion when they open the queued-prompt tray, start
             // a new streamed text block (linear reveal mask), or update tool-call counts (rolling
-            // odometers / subagent chips) — each snaps on `Commit::Unprompted` otherwise.
+            // odometers / subagent chips) — each snaps on `Commit::Unprompted` otherwise. A Code
+            // Mode script's nested calls arrive as `session.tool.progress`, so its "Ran N
+            // commands" rolls only when progress animates too; a call that fails ends on
+            // `session.tool.failed` (`opencode_kit::model::transcript`, official `data.ts`).
             let smooth = session_view::TimelineHost::smooth_timeline(self);
             let item = &e.data["item"];
             let queue_open = e.done.inbox && !e.done.transcript && ((ty == "session.inbox.enqueued" && item["type"] == "user" && item["delivery"] == "queue") || (ty == "session.inbox.delivery.changed" && e.data["delivery"] == "queue"));
@@ -287,7 +290,7 @@ impl App {
                     // A delivered steer's Pending fades as its prompt lands.
                     || e.done.steer_delivery
                     || (e.done.transcript
-                        && matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.reasoning.started" | "session.reasoning.ended" | "session.tool.input.started" | "session.tool.called" | "session.tool.success" | "session.tool.error")));
+                        && matches!(ty, "session.text.delta" | "session.reasoning.delta" | "session.reasoning.started" | "session.reasoning.ended" | "session.tool.input.started" | "session.tool.called" | "session.tool.progress" | "session.tool.success" | "session.tool.failed")));
             if animate {
                 tx.animated();
             }

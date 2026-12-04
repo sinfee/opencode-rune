@@ -107,7 +107,7 @@ pub trait PickerHost: ComposerHost {
     fn durable(&self) -> Selection {
         let pk = self.pickers();
         let info = self.picker_running();
-        let agent = pk.effective_agent(info.as_ref().map_or("", |i| i.agent.as_str())).to_owned();
+        let agent = pk.effective_agent(info.as_ref().map_or("", |i| i.agent.as_str()), self.picker_show_agent()).to_owned();
         if let Some(model) = info.map(|i| i.model).filter(|m| !m.id.is_empty()) {
             return Selection { model, agent, effort: Effort::Chosen };
         }
@@ -148,7 +148,10 @@ pub trait PickerHost: ComposerHost {
         let has_override = pk.selections.get(&scope).is_some();
         let picked = self.selection();
         if draft {
-            let agent = (!picked.agent.is_empty()).then(|| picked.agent.clone());
+            // Omit the client fallback before `/api/agent` lands so the server applies its
+            // configured `default_agent` instead of pinning `build`
+            // (`packages/app/src/providers/models/agent.ts:5-7`).
+            let agent = (!picked.agent.is_empty() && (has_override || !pk.agents.is_empty())).then(|| picked.agent.clone());
             let model = (!picked.model.id.is_empty()).then(|| picked.model.clone());
             return (agent, model);
         }
@@ -560,7 +563,7 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
                 search::score(&pk.search.text, &fields).map(|score| (score, m))
             })
             .collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| rune::text::compare_names(&a.1.name, &b.1.name)));
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| newest_first(&a.1.name, &b.1.name)));
         (Vec::new(), Vec::new(), group_by_provider(hits.into_iter().map(|(_, m)| m).collect()))
     } else {
         let prefs = &pk.prefs;
@@ -573,8 +576,14 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
         let recent: Vec<&Model> = recent.iter().filter(|k| !favorites.contains(k)).filter_map(find).collect();
         let favorites: Vec<&Model> = favorites.iter().filter_map(find).collect();
         let lead = |m: &Model| favorites.iter().chain(&recent).any(|x| x.key == m.key);
-        let mut rest: Vec<&Model> = pk.models.iter().filter(|m| m.speed.is_none() && pk.visible(m) && !lead(m)).collect();
-        rest.sort_by(|a, b| provider_rank(a).cmp(&provider_rank(b)).then_with(|| rune::text::compare_names(&a.name, &b.name)));
+        // A provider may list one model under two ids (an alias and its version, as Claude's
+        // `opus` and `claude-opus-5-5`): the first listed stands for both, and none repeats a lead row.
+        let named = |m: &Model, other: &Model| m.provider == other.provider && m.name == other.name;
+        let mut rest: Vec<&Model> = Vec::new();
+        for m in pk.models.iter().filter(|m| m.speed.is_none() && pk.visible(m) && !lead(m)) {
+            if !rest.iter().chain(&favorites).chain(&recent).any(|x| named(m, x)) { rest.push(m); }
+        }
+        rest.sort_by(|a, b| provider_rank(a).cmp(&provider_rank(b)).then_with(|| newest_first(&a.name, &b.name)));
         (favorites, recent, group_by_provider(rest))
     };
 
@@ -612,6 +621,49 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
         }
     }
     super::workspace::apply_workspace_grouping(pk, out)
+}
+
+/// Model names in order: families by name, each family's newest version first, so
+/// "Opus 5.5" leads "Opus 5" and "Opus 4.8". Versions are runs of digits and dots.
+pub(super) fn newest_first(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    #[derive(PartialEq)]
+    enum Tok { Text(String), Num(Vec<u64>) }
+    fn toks(s: &str) -> Vec<Tok> {
+        let mut out = Vec::new();
+        let mut chars = s.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() {
+                let mut run = String::new();
+                while let Some(&d) = chars.peek() {
+                    if !(d.is_ascii_digit() || d == '.') { break; }
+                    run.push(d);
+                    chars.next();
+                }
+                out.push(Tok::Num(run.split('.').filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()));
+            } else {
+                let mut run = String::new();
+                while let Some(&d) = chars.peek() {
+                    if d.is_ascii_digit() { break; }
+                    run.extend(d.to_lowercase());
+                    chars.next();
+                }
+                out.push(Tok::Text(run));
+            }
+        }
+        out
+    }
+    let (ta, tb) = (toks(a), toks(b));
+    for (x, y) in ta.iter().zip(&tb) {
+        let o = match (x, y) {
+            (Tok::Text(x), Tok::Text(y)) => x.cmp(y),
+            (Tok::Num(x), Tok::Num(y)) => y.cmp(x),
+            (Tok::Num(_), Tok::Text(_)) => Ordering::Less,
+            (Tok::Text(_), Tok::Num(_)) => Ordering::Greater,
+        };
+        if o != Ordering::Equal { return o; }
+    }
+    ta.len().cmp(&tb.len()).then_with(|| rune::text::compare_names(a, b))
 }
 
 /// Desktop's `popularProviders` (`providers/catalog/order.ts`), which lead the list in this order.
@@ -743,3 +795,4 @@ fn flyout_key<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.flyout_event(hover::machine::Event::Highlight { id: &id, option }, tx);
     true
 }
+

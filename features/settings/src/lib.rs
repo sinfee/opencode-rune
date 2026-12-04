@@ -15,6 +15,7 @@ mod interface_mode;
 mod mode_card;
 mod navigation_mode;
 pub mod new_navigation;
+pub mod row_layout;
 pub mod jobs;
 pub mod pages;
 mod rows;
@@ -110,6 +111,9 @@ pub struct Settings {
     pub smooth_timeline: Option<bool>,
     /// High-readability timeline (`readability`, default false): calibrated contrast, prose measure, and tuned typography.
     pub readability: Option<bool>,
+    /// High-readability › Justified text (`justifiedText`, default false): replies' prose set
+    /// justified with total-fit line breaks. Read [`Settings::justified_text`].
+    pub justified_text: Option<bool>,
     /// Flatten Code Mode scripts into native rows (`newCodeModeTimeline`, `opencode#67515`).
     pub new_code_mode_timeline: Option<bool>,
     /// macOS: Option in the terminal is Meta (Esc and the key, for a shell's word motions) instead
@@ -205,6 +209,7 @@ impl Default for Settings {
             sidebar_sections: None,
             smooth_timeline: None,
             readability: None,
+            justified_text: None,
             new_code_mode_timeline: None,
             terminal_option_meta: false,
             terminal_marks: Vec::new(),
@@ -250,6 +255,7 @@ impl Settings {
             if let Some(on) = self.sidebar_sections { m.insert("sidebarSections".into(), json!(on)); }
             if let Some(on) = self.smooth_timeline { m.insert("smoothTimelineV2".into(), json!(on)); }
             if let Some(on) = self.readability { m.insert("readability".into(), json!(on)); }
+            if let Some(on) = self.justified_text { m.insert("justifiedText".into(), json!(on)); }
             if let Some(on) = self.new_code_mode_timeline { m.insert("newCodeModeTimeline".into(), json!(on)); }
         }
         v
@@ -356,6 +362,7 @@ impl Settings {
             sidebar_sections: v["sidebarSections"].as_bool(),
             smooth_timeline: v["smoothTimelineV2"].as_bool(),
             readability: v["readability"].as_bool(),
+            justified_text: v["justifiedText"].as_bool(),
             new_code_mode_timeline: v["newCodeModeTimeline"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
             terminal_marks: v["terminal"]["marks"]
@@ -417,7 +424,14 @@ impl Settings {
 
     /// Experimental › Organize vertical sidebar › Consolidated (`navigationPrototype`, `settings/model.tsx`).
     pub fn navigation_prototype(&self) -> bool {
-        self.sidebar_organize.effective() == Organize::Consolidated
+        !self.new_navigation_enabled() && self.sidebar_organize.effective() == Organize::Consolidated
+    }
+
+    /// Search lives on Home and the sidebar has no Search button: Consolidated prototype, or New
+    /// navigation's Sessions mode (`settings/model.tsx:659`, `opencode#67795`).
+    pub fn home_search(&self) -> bool {
+        self.navigation_prototype()
+            || (self.new_navigation_enabled() && self.new_navigation.mode == crate::new_navigation::NavMode::Sessions)
     }
 
     /// The navigation prototype's List, else Tabs (`navigation`, `settings/model.tsx`).

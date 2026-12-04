@@ -109,6 +109,7 @@ pub enum SettingsRequest {
     InspectWorktree {
         attempt: u64,
         directory: String,
+        project_worktree: String,
         active: Option<String>,
         linked: bool,
     },
@@ -413,8 +414,8 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).err();
             SettingsReply::TitleModelSaved { key, previous, failed }
         }
-        SettingsRequest::InspectWorktree { attempt, directory, active, linked } => {
-            let inspection = worktrees::inspect_on_server(srv, &directory, active.as_deref(), linked);
+        SettingsRequest::InspectWorktree { attempt, directory, project_worktree, active, linked } => {
+            let inspection = worktrees::inspect_on_server(srv, &directory, &project_worktree, active.as_deref(), linked);
             SettingsReply::WorktreeInspected { attempt, inspection }
         }
         SettingsRequest::DeleteWorktree { attempt, target, force, active, linked } => {
@@ -423,8 +424,8 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let blocked = if force {
                 None
             } else {
-                match worktrees::inspect_on_server(srv, &target.directory, active.as_deref(), linked) {
-                    Some(i) if i.active || i.linked || i.dirty => Some(Skip::Blocked(i)),
+                match worktrees::inspect_on_server(srv, &target.directory, &target.project_worktree, active.as_deref(), linked) {
+                    Some(i) if i.active || i.linked || i.dirty || i.unchecked => Some(Skip::Blocked(i)),
                     Some(_) => None,
                     None => Some(Skip::Failed(None)),
                 }

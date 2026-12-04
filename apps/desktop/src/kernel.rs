@@ -278,7 +278,8 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::servers::health::HEALTH_WAKE)
         .register_slot(&crate::plugin_host::native::embeds::EMBEDS)
         .register_slot(&crate::plugin_host::aux_windows::AUX_MANAGER)
-        .register_slot(&crate::plugin_host::aux_windows::AUX_HOST);
+        .register_slot(&crate::plugin_host::aux_windows::AUX_HOST)
+        .register_slot(&crate::popup::FALLBACK_SEQ);
     #[cfg(feature = "stories")]
     b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();
@@ -318,8 +319,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         false
     });
     b.schedule(stage::INGEST_HYDRATE, "popup.poll", |s, _, tx| {
-        crate::popup::poll(s, tx);
-        false
+        crate::popup::poll(s, tx)
     });
 
     // The servers the window isn't checked out on: their launches, replies and streams.
@@ -486,6 +486,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         changed
     });
     b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
+        session_view::dock::permission::sync(s);
         let asked = s.take_asked_dock_face();
         if s.dock_face() != asked {
             s.morph(tx);

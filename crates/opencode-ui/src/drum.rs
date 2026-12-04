@@ -1,7 +1,12 @@
 //! Linear-masked vertical word drum: new text rises from below, old text exits through the
-//! top, both at 100% opacity, softened strictly by a tight `clip_fade_linear` window whose
-//! vertical ramps live in `WORD_PAD` (3 pt above and below the line box) and whose trailing
-//! horizontal ramp lives in `EDGE_X` (12 pt trailing padding).
+//! top, both at 100% opacity, feathered by a `clip_fade_linear` window whose vertical ramps
+//! live in `WORD_PAD` (8 pt above and below the line box) and whose trailing horizontal ramp
+//! lives in `EDGE_X` (12 pt trailing padding). Faces sit one line plus one pad apart, so the
+//! face before rests just past the top ramp's clear end and the next just past the bottom's.
+//!
+//! The live face keeps one key (`{key}.live`) as the words change: it moves to the new face's
+//! place at once and the outgoing words take a fresh node. Whatever runs inside the live face
+//! (a shimmer's loops) carries on across a change instead of starting over.
 //!
 //! Width springs directly to the new text's width on the same frame the reel starts rolling
 //! (`SLIDE` + `width_leads`). The reel runs on an interruptible `Live<[f32; 2]>` track so
@@ -155,7 +160,10 @@ impl<'a> Drum<'a> {
 
     pub fn build(self) -> El {
         let line = self.font.line_px();
-        let pitch = line + 2.0 * WORD_PAD;
+        // The window is the line with a feather above and below; faces sit a line and a feather
+        // apart, so a resting neighbour lies wholly in the clear part outside the window.
+        let window = line + 2.0 * WORD_PAD;
+        let pitch = line + WORD_PAD;
         let text_w = if self.text.is_empty() {
             0.0
         } else {
@@ -221,7 +229,7 @@ impl<'a> Drum<'a> {
         let mut strip = el()
             .key(format!("{}.reel", self.key))
             .pin(Some(1.0), Some(0.0), Some(EDGE_X), None)
-            .h(pitch)
+            .h(window)
             .frame_motion(Anim::INSTANT)
             .live_offset(reel.smooth_with(reel_anim))
             .transition(Transition::identity());
@@ -237,23 +245,28 @@ impl<'a> Drum<'a> {
                 }
             };
             let face_y = (*p - base) as f32 * pitch + WORD_PAD;
+            let face_key = if is_live { format!("{}.live", self.key) } else { format!("{}.f{p}", self.key) };
             let face_box = if self.shrink {
                 row()
-                    .key(format!("{}.f{p}", self.key))
+                    .key(face_key)
                     .pin(Some(self.lead), Some(face_y), Some(0.0), None)
                     .h(line)
                     .center_y()
                     .transition(Transition::none())
+                    // The live face jumps to its new place with the words; the reel rolls it.
+                    .instant_changes()
                     .child(face_el)
             } else {
                 let fw = if words.is_empty() { 0.0 } else { rune::text::measure(words, &[], self.font, None).0 };
                 row()
-                    .key(format!("{}.f{p}", self.key))
+                    .key(face_key)
                     .absolute(self.lead, face_y)
                     .w(fw)
                     .h(line)
                     .center_y()
                     .transition(Transition::none())
+                    // The live face jumps to its new place with the words; the reel rolls it.
+                    .instant_changes()
                     .child(face_el)
             };
             strip = strip.child(face_box);
@@ -264,7 +277,7 @@ impl<'a> Drum<'a> {
             .role("text")
             .label(self.text)
             .w(slot_w)
-            .h(pitch)
+            .h(window)
             .mt(-WORD_PAD)
             .mb(-WORD_PAD)
             .pl(1.0)

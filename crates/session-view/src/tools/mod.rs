@@ -301,7 +301,8 @@ pub fn cached<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], build: i
 
 fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_changes: bool, build: impl FnOnce() -> El) -> El {
     let Some(first) = calls.first() else { return col() };
-    if !s.reduced_motion() && calls.iter().any(|c| busy(c.status, cx.live)) {
+    // Busy tool shimmers stay animated under reduced motion (`opencode#67976`).
+    if calls.iter().any(|c| busy(c.status, cx.live)) {
         return build();
     }
     let mut h = std::hash::DefaultHasher::new();
@@ -514,7 +515,7 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
 
 fn title<S: TimelineHost>(s: &S, p: &Pal, t: &str, font: rune::TextStyle, d: Display) -> El {
     if d.busy() {
-        return crate::working::shimmer(s, p, t, font, 0.0).key("title");
+        return crate::working::shimmer(s, p, t, font).key("title");
     }
     text(t.to_owned()).key("title").font(font).color(p.muted)
 }

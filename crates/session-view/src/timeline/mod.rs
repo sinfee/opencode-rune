@@ -19,6 +19,7 @@ pub mod parts;
 mod projection;
 pub mod rhythm;
 mod span;
+mod turn_cache;
 pub mod tail;
 mod wrap;
 
@@ -70,7 +71,8 @@ pub enum RowContent {
     /// fold that made it, so spacing the rows never folds the turn again. `loc` directly addresses
     /// a single-step block (such as `Block::Subagent`) without re-folding the turn. `fold`: the
     /// disclosure the block folds by when that isn't the row's own key; empty for any other block.
-    Turn { start: usize, end: usize, block: usize, live: bool, shimmers: bool, pt: f32, edges: rhythm::Edges, loc: Option<turns::Loc>, fold: String },
+    /// `group` addresses a group's steps directly, just as `loc` addresses a single step.
+    Turn { start: usize, end: usize, block: usize, live: bool, shimmers: bool, pt: f32, edges: rhythm::Edges, loc: Option<turns::Loc>, group: Option<std::rc::Rc<Vec<turns::Loc>>>, fold: String },
     /// The running turn's tail (`tail::turn_tail`): the status line while it runs (`busy`),
     /// sealing in place as the reply's footer when it ends. `run`: the run's first prompt, which
     /// keys its fades, so a steer delivered mid-run keeps them and a new run lands at once.
@@ -109,7 +111,8 @@ impl RowSpec {
         // Prose always trims its bottom half-leading: the footer under it moves down by it
         // (`parts::footer_top`), so a row's height is the same whether its turn runs or ended.
         let trim_bottom = rhythm::prose_bottom_trim(body);
-        let md_el = markdown_view_find(s, p, &self.key, body, fade, live, Some(message), prompt);
+        let reveal = s.line_hold().reveal_lines(&t.session, message, part);
+        let md_el = crate::style::with_reveal_lines(reveal, || markdown_view_find(s, p, &self.key, body, fade, live, Some(message), prompt));
         let md_el = if trim_bottom > 0.0 { md_el.mb(-trim_bottom) } else { md_el };
         let words = col().w_full().pt(pt).child(md_el);
         let row = self.wrap(s, words);
@@ -131,7 +134,7 @@ impl RowSpec {
                     {
                         // Only a reply with a diagram in it follows the column's width.
                         let dw = if body.contains("mermaid") { crate::genui::width(s).to_bits() } else { 0 };
-                        let line = (crate::experiments::version_key(k), s.line_hold().paced(&t.session, &a.id, *part));
+                        let line = (crate::experiments::version_key(k), s.line_hold().paced(&t.session, &a.id, *part), s.line_hold().reveal_lines(&t.session, &a.id, *part).map(f32::to_bits));
                         // A code block's Copy shows its tick, its wrapping follows Settings and any
                         // per-block toggle, and math (display and inline) follows async completion;
                         // rows without fences read none of these.
@@ -195,7 +198,7 @@ impl RowSpec {
                     }
                 }
                 // Live thoughts and expanded standalone thoughts (async math/diagrams) stay unmemoized.
-                RowContent::Turn { start, end, block, live, shimmers, pt, .. } if !*shimmers && (self.key.starts_with("c-") || self.key.strip_prefix("th-").is_some_and(|r| !s.expanded().contains(&format!("r-{r}")))) => {
+                RowContent::Turn { start, end, block, live, shimmers, pt, group, .. } if !*shimmers && (self.key.starts_with("c-") || self.key.strip_prefix("th-").is_some_and(|r| !s.expanded().contains(&format!("r-{r}")))) => {
                     let disclosure = self.disclosure();
                     let open = s.expanded().contains(&disclosure);
                     // Shutting, the steps stay mounted under the row's clip, so the group builds
@@ -211,11 +214,13 @@ impl RowSpec {
                     let tools_exp = (open || shutting)
                         .then(|| (s.expanded().stamp("tool:"), s.expanded().stamp(&format!("{}:events:", self.key))));
                     let look = (p.theme, p.generation, p.dark, p.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(), crate::style::hover_none());
+                    let range = group.as_ref().and_then(|at| at.first().zip(at.last()))
+                        .map_or(*start..*end, |(first, last)| *start + first.entry as usize..*start + last.entry as usize + 1);
                     let ver = (
                         &t.session,
-                        group_hash::of(s, t, *start..*end, &detail, script_diffs, flatten_cm),
+                        group_hash::of(s, t, range, group.is_some(), &detail, script_diffs, flatten_cm),
                         (open || shutting).then_some((*start, *end)),
-                        *block,
+                        (group.is_none().then_some(*block), group),
                         *live,
                         [pt.to_bits(), self.room_under(s).to_bits(), fade.to_bits()],
                         look,
@@ -224,6 +229,13 @@ impl RowSpec {
                     );
                     return rune::memo(self.key.clone(), ver, || {
                         ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                        if let Some(at) = group
+                            && let Some(steps) = at.iter().map(|loc| loc.step(&t.messages[*start..*end], script_diffs)).collect::<Option<Vec<_>>>()
+                        {
+                            // A group's calls are disjoint from standalone calls whose output moves
+                            // across blocks; `group` handles its own in-group output placement.
+                            return self.wrap(s, turns::group(s, p, &t.session, &self.key, &steps, at, *start..*end, *live, fade, &Default::default()).pt(*pt));
+                        }
                         let blocks = turns::fold_with_flags(&entries(&t.messages[*start..*end], &detail), *live, &detail, script_diffs, flatten_cm);
                         self.wrap(s, turns::block_row(s, p, &t.session, &blocks, *block, *start..*end, *live, fade, *pt, flat_exec))
                     });
@@ -329,7 +341,7 @@ impl RowSpec {
             RowContent::CompactionQueued(run) => crate::compaction::queued(s, p, *run),
             RowContent::TurnDivider(run) => crate::compaction::divider_of(s, p, text(opencode_i18n::t!("ui.message.interrupted")).key("label").font(UI).color(p.faint), *run),
             RowContent::TurnDiff { idle, from, files, pt } => crate::turn_diff::view(s, p, &t.session, t.messages[*idle].id(), from, files, *pt),
-            RowContent::TurnTail { run, reply, anchor, busy, tail } => turn_tail(s, p, t, run, *reply, *anchor, *busy, *tail),
+            RowContent::TurnTail { run, reply, anchor, busy, tail } => turn_tail(s, p, t, &self.key, run, *reply, *anchor, *busy, *tail, fade),
             RowContent::TurnFooter { reply, anchor, interrupted, sources } => settled_tail(s, p, t, *reply, *anchor, *interrupted, *sources, reply.is_some() && latest_copy == *reply),
             RowContent::UserImages { id, pt } => attachments::view(s, p, id).map_or_else(col, |a| col().w_full().child(a)).pt(*pt),
             RowContent::ToolImages { start, end, tools } => attachments::tool_images(s, p, &t.messages[*start..*end], tools),
@@ -477,9 +489,12 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
     let eager = EAGER_ROWS.get();
     // Where it's drawn, for its place when it shows again (`recall`).
     let marks = s.ends().recall.marks(id);
+    marks.set_header(sticky);
+    stack = marks.stack(stack);
     if t.is_some() {
         let (marks, keys) = (marks.clone(), specs.clone());
         stack = stack.on_visible_rows(move |_: &mut S, shown| {
+            marks.set_at_top(shown.start == 0);
             marks.shown((shown.start.min(keys.len())..shown.end.min(keys.len())).filter_map(|i| keys.get(i).map(|r| r.key.as_str())));
             false
         });
@@ -678,7 +693,13 @@ pub fn turn_rows(out: &mut Vec<RowSpec>, steps: &[Entry], start: usize, end: usi
             Block::Group { key, steps, .. } => turns::group_disclosure_key(key, steps),
             _ => String::new(),
         };
-        let content = RowContent::Turn { start, end, block: i, live, shimmers, pt, edges: rhythm::block_edges(&b), loc, fold };
+        // Like `packages/session-ui/src/timeline-next/row.tsx`'s `indexGroupContents`,
+        // resolve only this group's refs, never re-fold every other group in the turn.
+        let group = match &b {
+            Block::Group { at, .. } if end - start == steps.len() => Some(std::rc::Rc::new(at.clone())),
+            _ => None,
+        };
+        let content = RowContent::Turn { start, end, block: i, live, shimmers, pt, edges: rhythm::block_edges(&b), loc, group, fold };
         match b {
             Block::Group { key, steps, .. } => {
                 // An open group's steps arrive whole: as a streaming row, opening one paced its

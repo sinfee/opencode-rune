@@ -50,8 +50,11 @@ pub(crate) const ORDER: &[&str] = &[
     "Timeline/Question answers",
     "Timeline/Compaction",
     "Timeline/Working",
+    "Timeline/Status line move",
+    "Timeline/Working relabel",
     "Timeline/Stop",
     "Timeline/Motion audit",
+    "Timeline/Command count",
     "Timeline/Steer and Pending",
     "Timeline/Sends behind waiting steers",
     "Timeline/Move to background",
@@ -125,4 +128,5 @@ pub(crate) const ORDER: &[&str] = &[
     "Shell/Automations",
     "Windows/Tab from another window",
     "Prototypes/Readability",
+    "Prototypes/Justified text",
 ];

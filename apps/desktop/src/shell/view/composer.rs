@@ -112,6 +112,15 @@ impl session_view::dock::DockHost for App {
     fn dock_parent(&self, id: &str) -> Option<String> {
         self.session(id).and_then(|i| i.parent.clone())
     }
+    fn dock_session_label(&self, id: &str) -> Option<String> {
+        let info = self.session(id)?;
+        let title = info.title.trim();
+        if !title.is_empty() {
+            return Some(title.to_owned());
+        }
+        let agent = info.agent.trim();
+        (!agent.is_empty()).then(|| opencode_kit::model::capitalize(agent))
+    }
     fn dock_auto_accept(&self) -> bool {
         self.settings.auto_accept
     }
@@ -151,6 +160,11 @@ impl session_view::dock::DockHost for App {
 impl ComposerHost for App {
     fn composer_docked_actions(&self) -> bool { touch::mounted(self) }
     fn composer_active_option(&self) -> Option<String> {
+        // When the commands popover's own search input is active, that combobox carries `active_descendant`
+        // (`suggestionsOpen` in `packages/app/src/composer/editor/editor.tsx:121-122`, `opencode#67958`).
+        if self.kernel.slots.get(&crate::suggestions::SUGGEST).search.focused {
+            return None;
+        }
         self.mention_active().map(|k| format!("mention-{k}")).or_else(|| self.slash_active().map(|id| format!("command-{id}")))
     }
     fn composer_edit(&self) -> &TextEdit {
