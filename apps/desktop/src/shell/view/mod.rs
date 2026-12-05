@@ -74,7 +74,6 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     crate::themes::set_raised_contrast(cx.system_increased_contrast());
     let dilated = matches!(s.settings.text_renderer.mode(), Some(rune::FontSmoothing::On | rune::FontSmoothing::Windfoil));
     opencode_ui::readability::set_frame(s.settings.readability(), dilated);
-    opencode_ui::readability::set_justified(s.settings.justified_text());
     s.appearance_state.motion.note_system(cx.system_reduced_motion());
     let p = pal(s.dark(cx));
     // Pages draw in the app's scheme, as Desktop's follow its `nativeTheme.themeSource`.
@@ -95,6 +94,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let safe = cx.safe_area().map(|inset| inset / *s.zoom);
     session_view::style::set_safe_area(safe);
     set_chrome(cx.chrome_insets(), *s.zoom, cx.env().scale, layout, narrow, s.settings.mobile_titlebar == crate::settings::TitlebarPosition::Bottom, safe[0] > 0.0);
+    opencode_ui::keycap::set_scale(cx.env().scale);
     session_view::style::set_narrow(narrow);
     session_view::style::set_pointer(cx.hover_none(), cx.touch_controls());
     // Timeline width sets the session column for everything this frame builds.
@@ -127,8 +127,15 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // as its Kobalte: 4px 6px padding and `--line-height-compact` (16px) line-height.
     let tip = rune_kit::TooltipStyle::from_kit(crate::palette::kit(p), rune_kit::TooltipAppearance::Compact);
     let tip_font = opencode_ui::tooltip::compact_text_style(tip.text_style());
+    let tip_key_font = rune::TextStyle { family: tip_font.family, ..opencode_ui::keycap::LABEL_SM };
     let (tip_px, tip_py) = opencode_ui::tooltip::COMPACT_PADDING;
-    cx.help_look(tip.padding(tip_px, tip_py).font(tip_font).help_look());
+    cx.help_look(
+        tip.padding(tip_px, tip_py)
+            .font(tip_font)
+            .help_look()
+            .keycaps(opencode_ui::keycap::fill(p, opencode_ui::keycap::Tone::Row), p.muted, tip_key_font, true)
+            .keycap_shape(15.0, 4.0, 3.5, 2.5, 6.0),
+    );
     // A quote's source stays lit in the timeline while its comment is written.
     cx.mark_texts(crate::quote::marks(s));
     crate::icons::prepare(s, cx);
@@ -152,18 +159,21 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // document root does (`language.tsx:397`); the caption buttons Rune draws stay put.
     let root = root.dir(ui_direction());
     root.on_key_preview(|s: &mut App, ev, tx| {
-            s.sidebar_inbox.focus.note_key(ev);
+            s.inbox_focus.note_key(ev);
+            crate::shell::navigation::note_key_preview(s, ev, tx);
             tx.live_only();
             false
         })
         .on_any_press(|s: &mut App, _, _, tx| {
-            s.sidebar_inbox.focus.note_pointer();
+            s.inbox_focus.note_pointer();
+            *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
             tx.live_only();
         })
         .on_key_up(|s: &mut App, ev, tx| crate::dictation::key_up(s, ev, tx))
         .on_window_focus(|s: &mut App, focused, tx| {
             s.plugins.window_blurred.set(!focused);
             if !focused {
+                *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
                 #[cfg(not(target_arch = "wasm32"))]
                 s.workspace_panes.browser.host.close_extension_popup();
                 s.clear_app_link_reviews();
@@ -252,7 +262,6 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         *s.sidebar_open,
         s.can_tear(),
         crate::tab_hints::shown(s),
-        crate::keymap::overrides::version(),
         crate::plugin_host::surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["titlebar:"]),
     );
@@ -436,15 +445,8 @@ pub(crate) fn project_or_dir(project: Option<&model::Project>, dir: &str) -> Str
 
 /// The sidebar as a region: a keystroke elsewhere builds none of it. Everything it shows is
 /// `Tracked` state it reads, but the palette, the chrome, the language (its direction) and the
-/// plugins' sidebar items, which are its inputs.
+/// plugins' sidebar items and measured scrollbar gutters, which are shared with its inner regions.
 fn sidebar_region(s: &App, p: &Pal) -> El {
-    let inputs = (
-        (p.theme, p.generation, p.dark),
-        format!("{:?}", chrome()),
-        opencode_i18n::locale().id(),
-        crate::plugin_host::surfaces_version(s),
-        crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
-        crate::keymap::overrides::version(),
-    );
+    let inputs = sidebar::region_inputs(s, p);
     rune::region_with("sidebar", inputs, || sidebar(s, p))
 }

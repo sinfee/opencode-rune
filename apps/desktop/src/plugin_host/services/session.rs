@@ -58,17 +58,17 @@ fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         let opts: spec::SessionListOptions =
             arg_opt_decode(ctx, args, 0, "SessionListOptions")?;
         with_app("Sessions.List", |app| {
-            let list = ctx.new_array(app.sessions.len());
+            let mut items = Vec::with_capacity(app.sessions.len());
             let dir_filter = opts.directory.as_deref().filter(|d| !d.is_empty());
             let active = crate::servers::runtime::active(app).clone();
-            let push_active = |ctx: &mut HostCtx<'_>, list: Val| -> JsResult<()> {
+            let push_active = |ctx: &mut HostCtx<'_>, items: &mut Vec<Val>| -> JsResult<()> {
                 for s in app.sessions.iter() {
                     if dir_filter.is_some_and(|d| s.directory != d) {
                         continue;
                     }
                     let v = session_value(ctx, app, &s.id)?;
                     if !v.is_nullish() {
-                        ctx.array_push(list, v);
+                        items.push(v);
                     }
                 }
                 Ok(())
@@ -76,16 +76,16 @@ fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
             match opts.server.as_deref().filter(|s| !s.is_empty()) {
                 None => {
                     cx::read(Dep::Sessions);
-                    push_active(ctx, list)?;
+                    push_active(ctx, &mut items)?;
                 }
                 Some("*") => {
                     cx::read(Dep::Sessions);
                     cx::read(Dep::Servers);
                     cx::read(Dep::AllSessions);
-                    push_active(ctx, list)?;
+                    push_active(ctx, &mut items)?;
                     for listed in crate::servers::runtime::listed() {
                         if !listed.signed_out && listed.key != active {
-                            push_peer_sessions(ctx, list, &listed.key, dir_filter)?;
+                            push_peer_sessions(ctx, &mut items, &listed.key, dir_filter)?;
                         }
                     }
                 }
@@ -93,15 +93,15 @@ fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                     let key = resolve_server_key(srv);
                     if key == active {
                         cx::read(Dep::Sessions);
-                        push_active(ctx, list)?;
+                        push_active(ctx, &mut items)?;
                     } else {
                         cx::read(Dep::Servers);
                         cx::read(Dep::PeerSessions(key.clone()));
-                        push_peer_sessions(ctx, list, &key, dir_filter)?;
+                        push_peer_sessions(ctx, &mut items, &key, dir_filter)?;
                     }
                 }
             }
-            Ok(list)
+            Ok(ctx.new_array_from(&items))
         })
     });
     let window = vmx.half.kind == crate::plugin_host::plugin::Kind::Window;
@@ -118,7 +118,7 @@ fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     method(ctx, obj, "Open", |ctx, _| {
         cx::read(Dep::Sessions);
         with_app("Sessions.Open", |app| {
-            let list = ctx.new_array(app.tabs.len());
+            let mut items = Vec::with_capacity(app.tabs.len());
             let active = crate::servers::runtime::active(app).clone();
             for tab in app.tabs.iter().filter(|t| t.kind == crate::tabs::TabKind::Session) {
                 // A tab of another server is what the window last read of it (its title and folder,
@@ -129,10 +129,10 @@ fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                     other_server_session(ctx, app, tab)?
                 };
                 if !value.is_nullish() {
-                    ctx.array_push(list, value);
+                    items.push(value);
                 }
             }
-            Ok(list)
+            Ok(ctx.new_array_from(&items))
         })
     });
     lazy_signals(ctx, vmx, obj, "Sessions", &["Changed", "RoutedChanged"])
@@ -236,13 +236,25 @@ pub(super) fn session_version_for(
     info: &opencode_kit::model::SessionInfo,
     busy: bool,
 ) -> u64 {
+    let t = rune::Tracked::untracked(&app.transcripts).get(&info.id);
+    let status = session_status_for(app, info, busy, has_assistant_failure(t));
+    let proj_id = session_project_id(app, info);
+    session_version_with(app, info, t, busy, status, proj_id)
+}
+
+pub(super) fn session_version_with(
+    app: &App,
+    info: &opencode_kit::model::SessionInfo,
+    t: Option<&opencode_kit::model::Transcript>,
+    busy: bool,
+    status: &'static str,
+    proj_id: Option<&str>,
+) -> u64 {
     let id = info.id.as_str();
-    let t = rune::Tracked::untracked(&app.transcripts).get(id);
     let last = last_usage_for(app, info, t);
     let cost = app.session_cost(id);
     let messages = t.map(|t| t.messages.len());
     let err_status = last_error_status(t);
-    let status = session_status_for(app, info, busy, has_assistant_failure(t));
     let usage = last.map(|(_, k)| (k.input, k.output, k.reasoning, k.cache_read, k.cache_write));
     let mut h = std::hash::DefaultHasher::new();
     (
@@ -260,7 +272,7 @@ pub(super) fn session_version_for(
             &info.model.id,
             &info.model.variant,
             &info.agent,
-            session_project_id(app, info),
+            proj_id,
             app.held(id),
         ),
     )
@@ -268,6 +280,26 @@ pub(super) fn session_version_for(
     // The Context tab lists the inbox's waiting input too.
     messages_version_for(app, Some(info.updated), t, id).hash(&mut h);
     h.finish()
+}
+
+pub(super) fn resolve_project_id_fast<'a>(
+    app: &'a App,
+    info: &'a opencode_kit::model::SessionInfo,
+    proj_by_id: &std::collections::HashMap<&'a str, &'a opencode_kit::model::Project>,
+    dir_cache: &mut std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
+) -> Option<&'a str> {
+    if !info.project.is_empty()
+        && let Some(&p) = proj_by_id.get(info.project.as_str())
+        && opencode_kit::path::same(opencode_kit::path::trim(&p.directory), opencode_kit::path::trim(info.directory.trim()))
+    {
+        return Some(p.id.as_str());
+    }
+    if let Some(&cached) = dir_cache.get(&(info.project.as_str(), info.directory.as_str())) {
+        return cached;
+    }
+    let resolved = session_project_id(app, info);
+    dir_cache.insert((info.project.as_str(), info.directory.as_str()), resolved);
+    resolved
 }
 
 /// What moves when session `id`'s newest messages or its inbox do, and not as Rune reads older

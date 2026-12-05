@@ -207,21 +207,29 @@ impl State {
         }
     }
 
-    fn has(&self, kind: Kind, k: &str) -> bool {
+    fn has(&self, kind: Kind, server: &str, id: &str) -> bool {
+        let eq = |x: &String| x.strip_prefix(server).and_then(|r| r.strip_prefix(SEP)) == Some(id);
         match self {
             Self::Waiting => false,
             Self::Booted { prefs, .. } | Self::BootedDirty { prefs, .. } | Self::Ready { prefs, .. } => match kind {
-                Kind::Hidden => prefs.hidden.iter().any(|x| x == k),
-                Kind::Muted => prefs.muted.iter().any(|x| x == k),
+                Kind::Hidden => prefs.hidden.iter().any(eq),
+                Kind::Muted => prefs.muted.iter().any(eq),
             },
         }
     }
 
-    fn hidden_at(&self, k: &str) -> Option<i64> {
+    fn hidden_at(&self, server: &str, id: &str) -> Option<i64> {
         match self {
             Self::Waiting => None,
             Self::Booted { prefs, .. } | Self::BootedDirty { prefs, .. } | Self::Ready { prefs, .. } => {
-                prefs.hidden_until_reply.get(k).copied()
+                if prefs.hidden_until_reply.is_empty() {
+                    return None;
+                }
+                prefs
+                    .hidden_until_reply
+                    .iter()
+                    .find(|(k, _)| k.strip_prefix(server).and_then(|r| r.strip_prefix(SEP)) == Some(id))
+                    .map(|(_, &at)| at)
             }
         }
     }
@@ -264,11 +272,11 @@ pub fn poll(host: &mut dyn SessionMenuHost) -> bool {
 }
 
 pub fn hidden(server: &ServerKey, id: &str) -> bool {
-    PREFS.with_borrow(|state| state.has(Kind::Hidden, &session_key(server.as_str(), id)))
+    PREFS.with_borrow(|state| state.has(Kind::Hidden, server.as_str(), id))
 }
 
 pub fn muted(server: &ServerKey, id: &str) -> bool {
-    PREFS.with_borrow(|state| state.has(Kind::Muted, &session_key(server.as_str(), id)))
+    PREFS.with_borrow(|state| state.has(Kind::Muted, server.as_str(), id))
 }
 
 /// A fixture can start before persistent storage is hydrated. Seed its in-memory
@@ -296,9 +304,24 @@ pub fn update(host: &mut dyn SessionMenuHost, kind: Kind, server: &ServerKey, id
     }
 }
 
+/// Monotonic preference generation for in-process view caches.
+pub fn current_generation() -> u64 {
+    PREFS.with_borrow(|state| state.generation().unwrap_or(0))
+}
+
+/// Fast O(1) check whether any session currently carries a `hiddenUntilReply` mark.
+pub fn has_hidden_until_reply() -> bool {
+    PREFS.with_borrow(|state| match state {
+        State::Waiting => false,
+        State::Booted { prefs, .. } | State::BootedDirty { prefs, .. } | State::Ready { prefs, .. } => {
+            !prefs.hidden_until_reply.is_empty()
+        }
+    })
+}
+
 /// Timestamp (ms) at which `(server, id)` was hidden until reply, if any (`opencode#67795`).
 pub fn hidden_at(server: &ServerKey, id: &str) -> Option<i64> {
-    PREFS.with_borrow(|state| state.hidden_at(&session_key(server.as_str(), id)))
+    PREFS.with_borrow(|state| state.hidden_at(server.as_str(), id))
 }
 
 /// Hides `(server, id)` until its next reply after `activity_ms` (`hideUntilReply`, `opencode#67795`).

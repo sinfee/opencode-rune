@@ -312,7 +312,13 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
     // can't play is read as any other file, and shows as the binary file it is. When a stale
     // reload arrives (e.g. a file changed while its session was off-screen), discard any prior
     // failed player or auth failure so a repaired/completed video retries cleanly.
-    if video::is_video(path) && host.files().reads.stale(session_id, path) {
+    let ticket_expired = host
+        .files()
+        .sessions
+        .get(session_id)
+        .and_then(|w| w.videos.get(path))
+        .is_some_and(video::FileVideo::ticket_expired);
+    if video::is_video(path) && (host.files().reads.stale(session_id, path) || ticket_expired) {
         let pane = host.files_mut();
         pane.forget_video_auth(session_id, path);
         if let Some(ws) = pane.sessions.get_mut(session_id) {
@@ -360,7 +366,7 @@ pub fn ensure_file_loaded(host: &mut dyn FilesHost, session_id: &str, path: &str
         // On wasm32, `video::source` returns `None` for any authenticated server (local or remote),
         // which intentionally falls through to `read_file` below.
         #[cfg(not(target_arch = "wasm32"))]
-        if server.is_local() {
+        if server.is_local() && !crate::data::is_machine_file(path) {
             let pane = host.files_mut();
             pane.reads.clear(session_id, path);
             let wrap = pane.wrap;
@@ -485,8 +491,8 @@ pub fn open_workspace_file_for_session(
     steal_focus: bool,
     tx: &mut Tx,
 ) {
-    // A skill's virtual file is no file of the folder the browser pane can show.
-    if lines.is_none() && !crate::data::is_virtual_skill(path) && host.opens_as_page(path) {
+    // A skill's or a machine's file is no file of the folder the browser pane can show.
+    if lines.is_none() && !crate::data::is_virtual(path) && host.opens_as_page(path) {
         host.open_workspace_preview(sid, path, tx);
         return;
     }

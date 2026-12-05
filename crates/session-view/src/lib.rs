@@ -9,7 +9,7 @@
 
 pub use opencode_runtime::detail;
 pub use opencode_ui::keymap::base as keymap;
-pub use opencode_ui::{dialog, focus, inline, odometer, palette, roll, scroller, sheet, themes};
+pub use opencode_ui::{dialog, focus, inline, keycap, odometer, palette, roll, scroller, sheet, themes};
 
 pub mod activity;
 pub mod agent_start;
@@ -30,7 +30,6 @@ mod video;
 pub mod jump;
 pub mod knobs;
 pub mod line_reveal;
-mod paragraph_hold;
 pub mod pickers;
 pub mod popover;
 pub mod question_row;
@@ -121,6 +120,15 @@ pub trait TimelineHost: Sized + 'static {
     fn now_ms(&self) -> i64 {
         0
     }
+    fn now_ms_untracked(&self) -> i64 {
+        self.now_ms()
+    }
+    fn now_minute_ms(&self) -> i64 {
+        self.now_ms().div_euclid(60_000) * 60_000
+    }
+    fn now_second_ms(&self) -> i64 {
+        self.now_ms().div_euclid(1_000) * 1_000
+    }
     fn reduced_motion(&self) -> bool {
         false
     }
@@ -147,6 +155,11 @@ pub trait TimelineHost: Sized + 'static {
     /// span's messages are compared.
     fn transcript_changed_from(&self, _session: &str, _since: u64) -> Option<usize> {
         None
+    }
+    /// Stable identity of the host's active transcript store (e.g. a per-server `Tracked` cell id),
+    /// disambiguating thread-local session caches across servers that share a session id.
+    fn transcript_source_id(&self) -> u64 {
+        0
     }
     fn session_directory(&self, _session: &str) -> Option<&str> {
         None
@@ -476,6 +489,9 @@ pub trait TimelineHost: Sized + 'static {
     /// (OpenCode (Rune)'s "Move to background" hint).
     fn turn_tail_extra(&self, _p: &palette::Pal, _session: &str, _lane: bool) -> Option<El> {
         None
+    }
+    fn turn_tail_extra_version(&self, _session: &str) -> u64 {
+        0
     }
     /// Extra elements rendered beneath an assistant turn's footer (`session.message.footer`).
     fn message_footer(&self, _p: &palette::Pal, _info: &timeline::MessageFooterInfo<'_>) -> Vec<El> {

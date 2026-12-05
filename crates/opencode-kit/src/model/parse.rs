@@ -133,7 +133,7 @@ pub fn parse_message(m: &Value) -> Option<Message> {
             Message::Assistant(Assistant {
                 id,
                 completed: m["time"]["completed"].as_i64(),
-                parts,
+                parts: parts.into(),
                 text_phases,
                 cost: m["cost"].as_f64().unwrap_or(0.0),
                 tokens: m["tokens"].is_object().then(|| Tokens::parse(&m["tokens"])),

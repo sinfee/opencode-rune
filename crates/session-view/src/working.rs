@@ -73,6 +73,15 @@ pub struct Working {
     /// Last live activity seen on the active session while settling, so `Handoff::Settling`
     /// never flashes `"Working"` during the 280 ms settle window.
     last_activity: Option<(String, LiveActivity)>,
+    /// Non-invalidating snapshot of the latest poll/callback app clock so fade exits and
+    /// remounted sweeps always start from the current frame time without reading `s.clock()`
+    /// (`Tracked<f64>`) inside view memos.
+    poll_clock: std::cell::Cell<f64>,
+    /// Last retry `(attempt, at_ms, countdown_secs)` drawn on this window's open session (`turn_errors::poll`).
+    pub(crate) retry_shown: Option<(u32, i64, i64)>,
+    /// Monotonic counter incremented whenever the active session's `Working` state transitions
+    /// (`sync`, `relabel`, `on_growth_settled`).
+    transitions: u64,
 }
 
 /// How long "Waiting for shell" or Thinking holds once the run drops back to plain Working:
@@ -131,7 +140,7 @@ enum Relabel {
 }
 
 /// What a working session waits on the user for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Waiting {
     Approval,
     Answer,
@@ -229,6 +238,16 @@ pub fn live_thoughts<'a>(messages: &'a [opencode_kit::model::Message], detail: &
 }
 
 impl Working {
+    /// Current poll/callback app clock, readable during view without subscribing to 60 Hz `clock`.
+    pub fn poll_clock(&self) -> f64 {
+        self.poll_clock.get()
+    }
+
+    /// Monotonic generation of `Working` state transitions.
+    pub fn transition_gen(&self) -> u64 {
+        self.transitions
+    }
+
     pub fn label(&self) -> &'static str {
         self.label.unwrap_or(opencode_i18n::t!("session.timeline.status.working"))
     }
@@ -243,6 +262,8 @@ impl Working {
             self.relabeled = Relabel::Finishing { old: self.label(), at: now, band: None };
         }
         self.label = Some(label);
+        self.poll_clock.set(now);
+        self.transitions = self.transitions.wrapping_add(1);
     }
     /// True while `(session, run_key)` is waiting on `El::on_growth_settled` after stream end.
     pub fn is_settling(&self, session: &str, run_key: &str) -> bool {
@@ -261,9 +282,12 @@ pub fn on_growth_settled<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) {
     if !should_release {
         return;
     }
+    let clock = s.clock();
     let w = s.working_state_mut();
+    w.poll_clock.set(clock);
     if let Handoff::Settling { session, run_key, .. } = std::mem::take(&mut w.handoff) {
         w.handoff = Handoff::Settled { session, run_key };
+        w.transitions = w.transitions.wrapping_add(1);
         tx.wake_after(std::time::Duration::from_secs_f64(f64::from(fade::FADE_OUT)));
     }
 }
@@ -303,6 +327,7 @@ pub fn sync<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
     // words as they were, no finishing pass over and no fade out, nothing below changes, so
     // the state isn't written (a write marks it changed for every view that reads it).
     let clock = s.clock();
+    s.working_state().poll_clock.set(clock);
     let active_sid = s.active_session_id().map(str::to_owned);
     let turn_info = active_sid.as_deref().and_then(|id| active_turn_info(s, id));
     let active_live = active_sid.as_deref().is_some_and(|id| s.is_session_live(id));
@@ -379,13 +404,18 @@ pub fn sync<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
     let live_activity = active_sid.as_deref().filter(|id| s.is_session_live(id)).and_then(|id| s.run_state(id).activity());
     let mut working = std::mem::take(s.working_state_mut());
     let handoff_changed = working.handoff != next_handoff;
+    let hold_changed = working.hold != hold;
     let words_changed = working.shown != shown;
-    let mut changed = words_changed || handoff_changed || working.fades.settle(clock);
-    if let (Some(sid), Some(act)) = (active_sid.as_deref(), live_activity) {
-        working.last_activity = Some((sid.to_owned(), act));
-    } else if matches!(next_handoff, Handoff::Idle | Handoff::Settled { .. }) {
-        working.last_activity = None;
-    }
+    let fades_settled = working.fades.settle(clock);
+    let next_activity = match (active_sid.as_deref(), live_activity) {
+        (Some(sid), Some(act)) => Some((sid.to_owned(), act)),
+        _ if matches!(next_handoff, Handoff::Idle | Handoff::Settled { .. }) => None,
+        _ => working.last_activity.clone(),
+    };
+    let activity_changed = working.last_activity != next_activity;
+    let mut active_changed = words_changed || hold_changed || handoff_changed || fades_settled || activity_changed;
+    let mut changed = words_changed || hold_changed || handoff_changed || fades_settled;
+    working.last_activity = next_activity;
     working.shown = shown;
     working.hold = hold;
     working.handoff = next_handoff;
@@ -400,8 +430,10 @@ pub fn sync<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
         working.fades.footer.show(&tk, active_has_prose, clock, true);
     }
     if let Some(next) = relabel {
+        active_changed |= working.relabeled != next;
         working.relabeled = next;
     }
+    let prev_active_since = active_sid.as_deref().and_then(|id| working.since.get(id).copied());
     let runs = working.since.len();
     working.since.retain(|id, _| s.is_session_live(id));
     changed |= working.since.len() != runs;
@@ -418,7 +450,13 @@ pub fn sync<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx) -> bool {
             working.since.insert(id.to_owned(), end);
         }
         working.relabeled = Relabel::Steady;
+        active_changed = true;
         changed = true;
+    }
+    active_changed |= active_sid.as_deref().and_then(|id| working.since.get(id).copied()) != prev_active_since;
+    working.poll_clock.set(clock);
+    if active_changed {
+        working.transitions = working.transitions.wrapping_add(1);
     }
     *s.working_state_mut() = working;
     if changed {
@@ -531,7 +569,7 @@ fn label_str<S: TimelineHost>(s: &S, p: &Pal, session: &str, on: bool, sweep: bo
     if !on || !sweep || words.is_empty() || s.reduced_motion() {
         return base;
     }
-    let clock = s.clock();
+    let clock = s.working_state().poll_clock();
     let run = Run { since: s.working_state().since.get(session).copied().unwrap_or(clock), now: clock };
     let lit = weak.mix(strong, s.knobs().get(&WORKING_INTENSITY));
     let w = width(words);
@@ -562,8 +600,7 @@ pub fn shimmer<S: TimelineHost>(s: &S, p: &Pal, words: &str, font: TextStyle) ->
     }
     let lit = weak.mix(strong, s.knobs().get(&WORKING_INTENSITY));
     let w = rune::text::measure(words, &[], font, None).0;
-    let now = s.clock();
-    sweep(Run { since: now, now }, words, font, base, lit, band(s, w))
+    sweep(Run { since: 0.0, now: 0.0 }, words, font, base, lit, band(s, w))
 }
 
 /// Where a run is: when it started and the app clock now.

@@ -18,6 +18,7 @@ const COLORS: [&str; 8] = ["orange", "yellow", "cyan", "green", "red", "pink", "
 
 /// What the chip shows of a turn: its prompt's id, how many pages it met, their first three
 /// sites (each with the host it was met on, whose favicon a site icon shows).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Chip {
     pub prompt: String,
     pub count: usize,
@@ -74,6 +75,36 @@ pub fn of(t: &Transcript, message: usize) -> Option<Chip> {
     }
     sites.truncate(3);
     (steps > 0).then(|| Chip { prompt: prompt.clone(), count, sites })
+}
+
+/// Hashes the source-chip inputs of assistant step `a` into `h` for `projection::shape`.
+pub(crate) fn hash_assistant_sources(a: &opencode_kit::model::Assistant, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    for part in &a.parts {
+        let Part::Tool { name, status, input, metadata, .. } = part else { continue };
+        if matches!(status, ToolStatus::Pending) {
+            continue;
+        }
+        match name.as_str() {
+            "websearch" => {
+                1u8.hash(h);
+                std::mem::discriminant(status).hash(h);
+                if matches!(status, ToolStatus::Completed) {
+                    for url in results(tool_output(status, metadata).unwrap_or_default()) {
+                        page(&url).hash(h);
+                    }
+                }
+            }
+            "webfetch" => {
+                if let Some(p) = input["url"].as_str().and_then(page) {
+                    2u8.hash(h);
+                    matches!(status, ToolStatus::Error).hash(h);
+                    p.hash(h);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The URLs of a search's `## [title](url)` result headings.

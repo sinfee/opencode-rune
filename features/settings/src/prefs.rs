@@ -205,22 +205,21 @@ choice! {
     TabGrouping { None => "none", "settings.general.row.tabGrouping.none", Project => "project", "settings.general.row.tabGrouping.project", Server => "server", "settings.general.row.tabGrouping.server" } default None
 }
 
-/// Only local and dev builds (and internal `pr-*` builds) offer the composer-integrated New
-/// question UI (`settings/model.tsx:357`, `opencode#66825`).
+/// The composer-integrated New question UI is available in every build
+/// (`settings/model.tsx`, `opencode#68047`).
 pub fn question_composer_available() -> bool {
-    let channel = crate::build_channel();
-    matches!(channel, "local" | "dev") || channel.starts_with("pr-")
+    true
 }
 
 impl crate::Settings {
-    /// Experimental › New question UI (`general.questionComposer`, `opencode#66825`): offered only
-    /// on local and dev builds, defaulting to `default` when unset (true live, false in fixtures).
+    /// Experimental › New question UI (`general.questionComposer`, `opencode#68047`): offered in
+    /// every build, defaulting to `default` when unset.
     pub fn question_composer_with_default(&self, default: bool) -> bool {
-        question_composer_available() && self.question_composer.unwrap_or(default)
+        self.question_composer.unwrap_or(default)
     }
 
-    /// Experimental › New question UI (`general.questionComposer`, `opencode#66825`): on by default
-    /// on local and dev builds.
+    /// Experimental › New question UI (`general.questionComposer`, `opencode#68047`): on by default
+    /// in every build.
     pub fn question_composer(&self) -> bool {
         self.question_composer_with_default(true)
     }
@@ -236,9 +235,9 @@ impl crate::Settings {
         self.readability.unwrap_or(false)
     }
 
-    /// Experimental › High-readability timeline › Justified text: only with High-readability on.
-    pub fn justified_text(&self) -> bool {
-        self.readability() && self.justified_text.unwrap_or(false)
+    /// Experimental › Snooze tabs: a tab's menu offers Snooze (off by default).
+    pub fn snooze_tabs(&self) -> bool {
+        self.snooze_tabs.unwrap_or(false)
     }
 
     pub fn new_code_mode_timeline(&self) -> bool {

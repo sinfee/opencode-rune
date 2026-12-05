@@ -6,7 +6,17 @@ pub use opencode_plugin_runtime::sources::{Found, Origin, Tier, content_hash};
 /// Sanitizes and interns `plugin`'s `icons/<name>.svg` files, logging any rejected icons to the
 /// plugin console.
 pub fn intern_icons(plugin: &str, files: &[(String, String)]) {
-    for (name, reason) in opencode_plugin_runtime::sources::intern_icons(plugin, files) {
+    log_rejected_icons(plugin, opencode_plugin_runtime::sources::intern_icons(plugin, files));
+}
+
+/// Sanitizes and interns `plugin`'s `icons/<name>.svg` files directly from `origin` without
+/// cloning its source files.
+pub fn intern_origin_icons(plugin: &str, origin: &Origin) {
+    log_rejected_icons(plugin, origin.intern_icons(plugin));
+}
+
+fn log_rejected_icons(plugin: &str, rejected: Vec<(String, String)>) {
+    for (name, reason) in rejected {
         crate::plugin_host::console::push(
             plugin,
             rune_psychoscript::LogLevel::Warn,
@@ -127,9 +137,6 @@ mod disk {
     }
 }
 
-pub fn scripts(origin: &Origin, files: &[(String, String)], folder: &str, entry: &str) -> rune_psychoscript::Sources {
-    origin.scripts(files, folder, entry)
-}
 
 /// The built-ins: the copies built into the binary, after (in a debug build) the repository's
 /// folders, so saving one reloads it. A release build reads no file here.
@@ -140,7 +147,9 @@ pub fn builtins() -> Vec<Found> {
     }
     #[cfg(not(disk_builtins))]
     {
-        let embedded = embedded::BUILTINS.iter().filter_map(|(_, files, catalogs)| opencode_plugin_runtime::sources::read_embedded(files, catalogs));
+        let embedded = embedded::BUILTINS
+            .iter()
+            .filter_map(|(_, files, psbc, catalogs)| opencode_plugin_runtime::sources::read_embedded(files, psbc, catalogs));
         #[cfg(debug_assertions)]
         let repo = opencode_plugin_runtime::sources::scan(Tier::Bundled, Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")));
         #[cfg(not(debug_assertions))]
@@ -165,7 +174,7 @@ pub fn folders() -> Vec<Found> {
     }
     let mut found: Vec<Found> = tiers.iter().flat_map(|(tier, dir)| opencode_plugin_runtime::sources::scan(*tier, dir)).collect();
     for f in found.iter_mut().filter(|f| f.tier.needs_trust()) {
-        f.hash = Some(content_hash(&f.origin.files()));
+        f.hash = Some(f.origin.content_hash());
     }
     found
 }
@@ -217,9 +226,9 @@ pub fn signals(id: &str) -> &'static [&'static str] {
 pub fn files_hash(id: &str, origin: &Origin, tier: Tier) -> Option<String> {
     let base = match origin {
         #[cfg(not(disk_builtins))]
-        Origin::Embedded(..) => embedded::HASHES.iter().find(|(p, _)| *p == id).map(|(_, h)| (*h).to_owned()),
+        Origin::Embedded { .. } => embedded::HASHES.iter().find(|(p, _)| *p == id).map(|(_, h)| (*h).to_owned()),
         #[cfg(disk_builtins)]
-        Origin::Embedded(..) => None,
+        Origin::Embedded { .. } => None,
         Origin::Dir { files, .. } if tier == Tier::Bundled => Some(content_hash(files)),
         Origin::Dir { .. } => None,
     }?;
@@ -243,7 +252,7 @@ pub fn builtin_ids() -> impl Iterator<Item = &'static str> {
     }
     #[cfg(not(disk_builtins))]
     {
-        embedded::BUILTINS.iter().map(|(id, _, _)| *id)
+        embedded::BUILTINS.iter().map(|(id, _, _, _)| *id)
     }
 }
 

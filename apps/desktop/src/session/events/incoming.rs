@@ -61,6 +61,8 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                     crate::session_menu::unread::set(s, &server, id, false);
                     crate::session_menu::preferences::forget(s, &server, id);
                     crate::pickers::saved::forget(s, id);
+                    let ids: Vec<String> = std::iter::once(id.to_owned()).chain(e.done.deleted.iter().cloned()).collect();
+                    crate::tabs::snooze::forget(s, &server, &ids);
                     moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
                 } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
                     let server = crate::servers::runtime::active(s).clone();
@@ -68,6 +70,12 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 }
                 if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
                     crate::session_state::missing(s, &open_id, tx);
+                }
+                // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
+                // archive here does (`tabs::strip_motion`), unless its page was showing: that
+                // page changes, and lands at once.
+                if matches!(e.ty.as_str(), "session.deleted" | "session.archived") && !gone && !moved {
+                    tx.animated();
                 }
                 reacted | gone | moved
             }
@@ -115,6 +123,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         // The first open: the link was never down, but the health poll can stand down now.
         Incoming::Opened => {
             reconnect::back(s);
+            crate::inbox_model::retry_failed_archived(s);
             let active_server = crate::servers::runtime::active(s).clone();
             crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             crate::start_location::ask(s);
@@ -252,6 +261,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         }
         Incoming::Children { sessions, .. } => s.children_listed(sessions),
         Incoming::Messages { session, messages } => {
+            s.pages.sync.server_read(&session);
             if s.queue.starts.has(&session) {
                 s.promote_start(&session, None, tx);
             }

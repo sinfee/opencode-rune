@@ -104,7 +104,7 @@ pub(super) fn action_row(p: &Pal, key: &str, glyph: &'static Icon, label: &str, 
                     .a11y_hidden()
                     .group_opacity(0.0, 1.0)
                     .child(row().grow(1.0).min_w(0.0).h(28.0).center_y().child(name()))
-                    .child(row().key("hint").h(28.0).center_y().child(crate::keymap::chips(p, keys))),
+                    .child(row().key("hint").h(28.0).center_y().child(opencode_ui::keycap::chord(p, &keys, opencode_ui::keycap::Size::Md, opencode_ui::keycap::Tone::Selected))),
             ),
     )
 }
@@ -156,7 +156,7 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
         _ => (1.0 - FADE_FLOOR, SIDEBAR_SPRING.into()),
     };
     let row_h = chrome().row_h;
-    let body = contents_region(s, p, chrome().top() - row_h, surface, peek_shown);
+    let body = contents_region(s, p, chrome().top() - row_h, peek_shown);
     let dim = el()
         .key("sidebar-dim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -208,25 +208,42 @@ fn surface_width(s: &App) -> f32 {
     *s.sidebar_w + if s.peek_state().shown() { GAP_ROOM } else { 0.0 }
 }
 
-/// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
-/// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
-fn contents_region(s: &App, p: &Pal, top: f32, surface: f32, peek_shown: bool) -> El {
-    let inputs = (
+/// Untracked inputs shared by every sidebar cache boundary. Nested regions propagate
+/// Tracked/Cx reads, not input hashes: the outer region must see gutter changes too.
+pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
+    (
         (p.theme, p.generation, p.dark),
-        format!("{:?}", chrome()),
+        chrome(),
         opencode_i18n::locale().id(),
         crate::plugin_host::surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
         crate::keymap::overrides::version(),
-        surface.to_bits(),
-        peek_shown,
-    );
-    rune::region_with("sidebar-contents", inputs, || contents(s, p, top, peek_shown))
+        (
+            crate::servers::version(),
+            crate::servers::health::version(),
+            crate::servers::runtime::sidecar_stamp(),
+            crate::plugin_host::server_sources::version(),
+            crate::projects::home::store_version(),
+            opencode_kit::model::project_sandboxes_version(),
+        ),
+        // Native gutters are measured after layout, outside Tracked state. A list must
+        // rebuild once when its scrollbar appears/disappears, even if its rows are unchanged.
+        ["tab-groups-scroll", "customize-scroll", "recent-scroll", "consolidated-scroll",
+            crate::tabs::sections::SCROLL_KEY, "inbox-scroll", "inbox-working-rows"]
+            .map(|key| opencode_ui::scroller::gutter(key) > 0.0),
+    )
+}
+
+/// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
+/// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
+fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
+    let inputs = (region_inputs(s, p), peek_shown);
+    rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
 }
 
 /// What the sidebar holds, `w` wide from `top` down: the header line where the traffic lights
 /// share it, Home, Search sessions and New session, then the tabs (or the inbox).
-fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
+fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash::Hash) -> El {
     let chrome = chrome();
     let home = s.route == Route::Home && !s.settings_open();
     let new = || action_row(p, "new", &ic::EDIT, t!("command.session.new"), crate::keymap::Bind::TabNew.keycaps(), false)
@@ -239,6 +256,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
     let header_standalone = !has_native_header && !header_slots.is_empty();
     let mut header_slots_iter = Some(header_slots);
     col()
+        .key("sidebar-contents")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -249,26 +267,21 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
         // Shares the session header's 48px centre line with the traffic lights; drags the window.
         // A titlebar row above holds the toggle instead (`titlebar.tsx` on Windows).
         .children(has_native_header.then(|| {
-            let lights_w = (chrome.lights_end - INSET_START).max(0.0);
-            let menu_w = if cfg!(target_os = "linux") { 34.0 } else { 0.0 };
-            let plugin_w = header_slots_iter.as_ref().map_or(0.0, |slots| slots.len() as f32 * 32.0);
-            let fits_history = *s.sidebar_w >= INSET_START + lights_w + menu_w + super::titlebar::HISTORY_W + plugin_w + 28.0 + INSET_END + 12.0;
             row()
                 .key("sidebar-header")
                 .w_full()
                 .h(48.0)
                 .mb(2.0)
-                .gap(4.0)
+                .gap(8.0)
                 .center_y()
                 .window_drag()
                 // The lights' end, less the sidebar's start padding.
-                .child(el().key("lights").w(lights_w).h(28.0))
+                .child(el().key("lights").w((chrome.lights_end - INSET_START).max(0.0)).h(28.0))
                 // Linux has no titlebar row with side tabs, so its app menu leads this header
                 // (official `titlebar.tsx`'s `linux()` branch, opencode#65912): its glyph sits 2
                 // further into its slot than the sidebar's icons sit into their rows (`-ms-0.5`).
                 .children(cfg!(target_os = "linux").then(|| crate::app_menu::button(s, p).ml(-2.0)))
                 .child(spacer())
-                .children(fits_history.then(|| super::titlebar::history_buttons(s, p).matched(super::titlebar::NAV_HISTORY).motion(GLIDE)))
                 .children(header_in_row.then(|| {
                     row()
                         .key("plugin-sidebar-header")
@@ -300,7 +313,13 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
         .children((s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions).then(|| {
             if crate::tabs::groups::on(s) { tab_groups::controls(s, p) } else { el().key("tabs-gap").w_full().h(16.0) }
         }))
-        .child(list(s, p))
+        // The history header reads sidebar_w to decide which buttons fit. Its resize must
+        // not rebuild the session list, whose rows only need the new layout constraints.
+        .child(rune::region_with("sidebar-list", inputs, || {
+            // A region owns its root key. Keep each surface's key below it so switches
+            // crossfade and different scrollers never share a node or scroll offset.
+            col().key("sidebar-list").w_full().grow(1.0).shrink().min_h(0.0).child(list(s, p))
+        }))
         .children(crate::plugin_host::sidebar_items(s, p))
 }
 

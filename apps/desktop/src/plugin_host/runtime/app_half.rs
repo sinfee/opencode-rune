@@ -5,21 +5,54 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_plugin_spec::{DisposeReason, Manifest};
 use rune::Tx;
-use rune_psychoscript::{Data, JsFn, LogLevel, Script};
+use rune_psychoscript::{Compiled, Data, JsFn, LogLevel, Script, Sources};
 
 use super::plugin::{Half, Kind};
 use super::vm;
 use crate::App;
-use crate::plugin_host::{Catalogs, Tier, console, cx, services};
+use crate::plugin_host::{Catalogs, Origin, Tier, console, cx, services};
+
+/// Identity of the immutable source snapshot an [`AppHalf`]'s cached [`Compiled`] bundle came from,
+/// so a window half only reuses bytecode matching the exact same embedded table or disk snapshot.
+#[derive(Clone)]
+enum OriginKey {
+    Embedded {
+        files: &'static [(&'static str, &'static str)],
+        psbc: &'static [(&'static str, &'static [u8])],
+    },
+    Dir(Arc<[(String, String)]>),
+}
+
+impl OriginKey {
+    fn from_origin(origin: &Origin) -> Self {
+        match origin {
+            Origin::Embedded { files, psbc, .. } => Self::Embedded { files, psbc },
+            Origin::Dir { files, .. } => Self::Dir(files.clone()),
+        }
+    }
+
+    fn matches(&self, origin: &Origin) -> bool {
+        match (self, origin) {
+            (
+                Self::Embedded { files: a, psbc: ap },
+                Origin::Embedded { files: b, psbc: bp, .. },
+            ) => std::ptr::eq(*a, *b) && std::ptr::eq(*ap, *bp),
+            (Self::Dir(a), Origin::Dir { files: b, .. }) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
 
 pub struct AppHalf {
     pub script: Script,
     pub half: Rc<Half>,
     updater_rev: Cell<u64>,
+    compiled: RefCell<Option<(OriginKey, Compiled)>>,
 }
 
 /// Explicit shutdown state machine for the process-wide app halves.
@@ -75,7 +108,20 @@ thread_local! {
 }
 
 /// Starts plugin `manifest`'s app half from `sources`, unless it runs already.
-pub fn ensure(app: &App, tier: Tier, manifest: &Manifest, files: &[(String, String)], catalogs: Catalogs, sources: rune_psychoscript::Sources) {
+///
+/// App halves never render UI, so they always run with `ScriptOptions::with_ui(false)`. When
+/// `compiled` is supplied (shared from batch boot or the window half via `Compiled::with_entry`),
+/// the app half skips parsing/compiling completely; otherwise it compiles lazily so an app half
+/// starting ahead of its window half only compiles the modules it actually `require`s.
+pub fn ensure(
+    app: &App,
+    tier: Tier,
+    manifest: &Manifest,
+    catalogs: Catalogs,
+    origin: &Origin,
+    sources: Sources,
+    compiled: Option<Compiled>,
+) {
     if QUIT_PHASE.get() != AppQuitPhase::Running {
         return;
     }
@@ -84,8 +130,26 @@ pub fn ensure(app: &App, tier: Tier, manifest: &Manifest, files: &[(String, Stri
     }
     let half = Half::new(&manifest.id, Kind::App, tier);
     *half.catalogs.borrow_mut() = catalogs;
-    super::sources::intern_icons(&manifest.id, files);
-    let script = cx::enter(app, || Script::with_options(&format!("{}@app", manifest.id), sources, vm::options(half.clone())));
+    let options = vm::options(half.clone()).with_ui(false);
+    let compiled = match compiled {
+        Some(c) => Ok(c),
+        None => sources.compile_lazy(),
+    };
+    let (script, cached) = match compiled {
+        Ok(c) => {
+            let cached = Some((OriginKey::from_origin(origin), c.clone()));
+            let script = cx::enter(app, || {
+                Script::with_compiled(&format!("{}@app", manifest.id), sources, c, options)
+            });
+            (script, cached)
+        }
+        Err(_) => {
+            let script = cx::enter(app, || {
+                Script::with_options(&format!("{}@app", manifest.id), sources, options)
+            });
+            (script, None)
+        }
+    };
     if let Some(w) = app.plugins.waker.clone() {
         script.set_waker(w);
     }
@@ -94,7 +158,47 @@ pub fn ensure(app: &App, tier: Tier, manifest: &Manifest, files: &[(String, Stri
         console::push(&manifest.id, LogLevel::Error, &format!("{entry}: {}", e.message));
     }
     half.adopt(script.vm_id());
-    HALVES.with_borrow_mut(|h| h.push(Rc::new(AppHalf { script, half, updater_rev: Cell::new(0) })));
+    HALVES.with_borrow_mut(|h| {
+        h.push(Rc::new(AppHalf {
+            script,
+            half,
+            updater_rev: Cell::new(0),
+            compiled: RefCell::new(cached),
+        }))
+    });
+}
+
+/// Returns the cached [`Compiled`] module bundle for plugin `id`'s running app half when it came
+/// from the exact same `origin`, allowing the window half (or a second window) to reuse already
+/// compiled bytecode via `Sources::compile_from` / `Compiled::with_entry`.
+pub fn compiled_for(id: &str, origin: &Origin) -> Option<Compiled> {
+    HALVES.with_borrow(|h| {
+        h.iter()
+            .find(|a| &*a.half.id == id)
+            .and_then(|a| {
+                a.compiled
+                    .borrow()
+                    .as_ref()
+                    .filter(|(key, _)| key.matches(origin))
+                    .map(|(_, c)| c.clone())
+            })
+    })
+}
+
+/// If plugin `id`'s app half is already running, promotes its cached [`Compiled`] bundle to the
+/// eagerly compiled `compiled` bundle when its `OriginKey` matches `origin`, and returns `true`.
+/// Returns `false` when no app half is running yet for `id`.
+pub fn upgrade_compiled(id: &str, origin: &Origin, compiled: &Compiled) -> bool {
+    HALVES.with_borrow(|h| {
+        let Some(a) = h.iter().find(|a| &*a.half.id == id) else {
+            return false;
+        };
+        let mut slot = a.compiled.borrow_mut();
+        if slot.as_ref().is_some_and(|(key, _)| key.matches(origin)) {
+            *slot = Some((OriginKey::from_origin(origin), compiled.clone()));
+        }
+        true
+    })
 }
 
 /// Whether plugin `id`'s app half runs.

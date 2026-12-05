@@ -178,7 +178,7 @@ fn last_blocking<'a>(s: &'a App, session: &str) -> Option<(&'a str, Option<i64>)
     if s.root_of(session) != session || s.stops.has(session) || !s.session_busy(session) {
         return None;
     }
-    s.transcripts.get(session)?.open_reply()?.parts.iter().rev().find_map(|p| match p {
+    rune::Tracked::untracked(&s.transcripts).get(session)?.open_reply()?.parts.iter().rev().find_map(|p| match p {
         Part::Tool { id, name, status: ToolStatus::Running, metadata, .. }
             if name == "shell" || (name == "execute" && metadata["background"] == true) =>
         {
@@ -264,6 +264,24 @@ pub fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// `Button` (`message-timeline.tsx:57-68`, `button.css:6-26,46-50,304-322`): 24 tall, 9 a side,
 /// 4 corners, 6 between its words and keys, 13 px at 530 in `text-faint`, `overlay-hover` under
 /// the pointer and `overlay-pressed` held, with no fade; its keys the neutral `Keybind`.
+pub fn hint_version(s: &App, session: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let bg = &s.appearance_state.background;
+    let mounted = match &bg.hint {
+        Hint::Waiting { session: at, part, .. } | Hint::Shown { session: at, part } => {
+            at == session && last_blocking(s, session).is_some_and(|(id, _)| id == part)
+        }
+        Hint::Fading { session: at, .. } => at == session,
+        Hint::Hidden => return 0,
+    };
+    if !mounted {
+        return 0;
+    }
+    let mut h = std::hash::DefaultHasher::new();
+    (1u8, matches!(bg.hint, Hint::Shown { .. }), crate::keymap::overrides::version()).hash(&mut h);
+    h.finish().max(1)
+}
+
 pub fn hint(s: &App, p: &Pal, session: &str, lane: bool) -> Option<El> {
     let bg = &s.appearance_state.background;
     let mounted = match &bg.hint {
@@ -291,6 +309,6 @@ pub fn hint(s: &App, p: &Pal, session: &str, lane: bool) -> Option<El> {
             s.move_to_background(tx);
         })
         .child(text(opencode_i18n::t!("session.background.moveRunning")).font(UI_MED).color(p.faint))
-        .child(crate::keymap::keycaps(p, crate::keymap::Bind::Background));
+        .child(opencode_ui::keycap::chord(p, crate::keymap::Bind::Background.keycaps(), opencode_ui::keycap::Size::Sm, opencode_ui::keycap::Tone::Row));
     Some(if matches!(bg.hint, Hint::Shown { .. }) { hint } else { hint.inert().a11y_hidden() })
 }

@@ -3,6 +3,8 @@
 //! kept current by the same events `/api/event` streams.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde_json::Value;
@@ -346,11 +348,149 @@ impl TextPhase {
     }
 }
 
+pub(super) fn next_part_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Generation-tracked sequence of [`Part`]s on an [`Assistant`] step.
+///
+/// Dereferences to `&[Part]` for zero-overhead slice reads while keeping `items` and `gens`
+/// private so every mutation automatically bumps that slot's `NonZeroU64` generation.
+#[derive(Clone, Debug, Default)]
+pub struct Parts {
+    items: Vec<Part>,
+    gens: Vec<u64>,
+}
+
+impl Parts {
+    pub fn from_vec(items: Vec<Part>) -> Self {
+        let gens = (0..items.len()).map(|_| next_part_gen()).collect();
+        Self { items, gens }
+    }
+
+    pub fn gen_of(&self, index: usize) -> Option<NonZeroU64> {
+        if self.gens.len() != self.items.len() {
+            return None;
+        }
+        NonZeroU64::new(*self.gens.get(index)?)
+    }
+
+    pub fn restamp(&mut self) {
+        self.gens.clear();
+        self.gens.extend((0..self.items.len()).map(|_| next_part_gen()));
+    }
+
+    pub fn push(&mut self, part: Part) {
+        self.items.push(part);
+        self.gens.push(next_part_gen());
+    }
+
+    pub fn set(&mut self, index: usize, part: Part) {
+        self.items[index] = part;
+        self.gens[index] = next_part_gen();
+    }
+
+    pub fn update<R>(&mut self, index: usize, f: impl FnOnce(&mut Part) -> R) -> Option<R> {
+        let item = self.items.get_mut(index)?;
+        let out = f(item);
+        if let Some(g) = self.gens.get_mut(index) {
+            *g = next_part_gen();
+        }
+        Some(out)
+    }
+
+    pub fn update_first<R>(&mut self, f: impl FnOnce(&mut Part) -> R) -> Option<R> {
+        self.update(0, f)
+    }
+
+    pub fn update_last<R>(&mut self, f: impl FnOnce(&mut Part) -> R) -> Option<R> {
+        let last = self.items.len().checked_sub(1)?;
+        self.update(last, f)
+    }
+
+    /// Visits each part mutably; bumps `part_gen` for every slot where `f` returns `true`.
+    pub fn update_each(&mut self, mut f: impl FnMut(usize, &mut Part) -> bool) -> bool {
+        let mut any = false;
+        for (i, item) in self.items.iter_mut().enumerate() {
+            if f(i, item) {
+                if let Some(g) = self.gens.get_mut(i) {
+                    *g = next_part_gen();
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&Part) -> bool) {
+        let gens = &mut self.gens;
+        let mut read = 0usize;
+        let mut write = 0usize;
+        self.items.retain(|part| {
+            let keep = f(part);
+            if keep {
+                if write != read {
+                    gens[write] = gens[read];
+                }
+                write += 1;
+            }
+            read += 1;
+            keep
+        });
+        gens.truncate(write);
+    }
+}
+
+impl std::ops::Deref for Parts {
+    type Target = [Part];
+
+    fn deref(&self) -> &[Part] {
+        &self.items
+    }
+}
+
+impl From<Vec<Part>> for Parts {
+    fn from(items: Vec<Part>) -> Self {
+        Self::from_vec(items)
+    }
+}
+
+impl<const N: usize> From<[Part; N]> for Parts {
+    fn from(items: [Part; N]) -> Self {
+        Self::from_vec(Vec::from(items))
+    }
+}
+
+impl FromIterator<Part> for Parts {
+    fn from_iter<I: IntoIterator<Item = Part>>(iter: I) -> Self {
+        Self::from_vec(iter.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a Parts {
+    type Item = &'a Part;
+    type IntoIter = std::slice::Iter<'a, Part>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl IntoIterator for Parts {
+    type Item = Part;
+    type IntoIter = std::vec::IntoIter<Part>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Assistant {
     pub id: String,
     pub completed: Option<i64>,
-    pub parts: Vec<Part>,
+    pub parts: Parts,
     /// Optional provider `native.phase` labels by `parts` index (empty unless the provider sent one).
     pub text_phases: Vec<(usize, TextPhase)>,
     pub cost: f64,
@@ -379,6 +519,18 @@ pub struct Assistant {
 }
 
 impl Assistant {
+    pub fn part_gen(&self, part: usize) -> Option<NonZeroU64> {
+        self.parts.gen_of(part)
+    }
+
+    pub(super) fn restamp_parts(&mut self) {
+        self.parts.restamp();
+    }
+
+    pub(super) fn push_part(&mut self, part: Part) {
+        self.parts.push(part);
+    }
+
     pub fn text_phase(&self, part: usize) -> Option<TextPhase> {
         self.text_phases.iter().find_map(|&(idx, phase)| (idx == part).then_some(phase))
     }

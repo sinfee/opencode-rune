@@ -58,7 +58,7 @@ fn partition(s: &App) -> (Vec<&SessionInfo>, Vec<&SessionInfo>, bool) {
 }
 
 fn window_recent<'a>(s: &App, mut recent: Vec<&'a SessionInfo>) -> (Vec<&'a SessionInfo>, bool) {
-    let cutoff = *s.now_ms - WINDOW_MS;
+    let cutoff = s.now_minute_ms() - WINDOW_MS;
     let in_window = recent.iter().position(|i| s.recent_page.time(i) < cutoff).unwrap_or(recent.len());
     let limit = in_window.min(VISIBLE) + s.project_state.recent.revealed;
     let more = recent.len() > limit;
@@ -226,7 +226,7 @@ fn consolidated_groups(s: &App) -> (Vec<ViewGroup<&SessionInfo>>, bool) {
             }
         })
         .collect();
-    (recent_view::build_groups(rows, view, *s.now_ms, &servers), more)
+    (recent_view::build_groups(rows, view, s.now_minute_ms(), &servers), more)
 }
 
 fn is_selected_session(s: &App, id: &str) -> bool {
@@ -475,7 +475,7 @@ fn session_row(
     let muted = preferences::muted(here, id);
     let view = recent_view::current(s);
     let subtitle = (consolidated && !muted)
-        .then(|| recent_view::meta_label(view, recent_status(s, here, id), info.created, s.recent_page.time(info), *s.now_ms))
+        .then(|| recent_view::meta_label(view, recent_status(s, here, id), info.created, s.recent_page.time(info), s.now_minute_ms()))
         .flatten();
     let row_data = super::rows::RecentTabRow {
         info,
@@ -697,13 +697,7 @@ fn drafts_strip(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bo
         let uid = tab.uid();
         let active_tab = selected == Some(uid.as_str());
         let shortcut = nav_order.iter().position(|u| u == &uid).filter(|&i| i < 9).map(|i| i + 1);
-        let words = s.draft_text(&tab.id).unwrap_or_default();
-        let title = words
-            .trim()
-            .lines()
-            .next()
-            .filter(|l| !l.trim().is_empty())
-            .map_or_else(|| t!("command.session.new").to_owned(), |l| l.trim().to_owned());
+        let title = crate::tabs::draft_title(s.draft_text(&tab.id).as_deref());
         let mut item = TabItem::new(uid.clone(), title).closable(true);
         item = match shortcut {
             Some(n) => item.avatar(crate::view::tab_strip::draft_avatar(p, active_tab, n, show_hints)),

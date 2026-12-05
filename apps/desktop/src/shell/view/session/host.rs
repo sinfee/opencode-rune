@@ -28,6 +28,15 @@ impl session_view::TimelineHost for App {
     fn now_ms(&self) -> i64 {
         *self.now_ms
     }
+    fn now_ms_untracked(&self) -> i64 {
+        *rune::Tracked::untracked(&self.now_ms)
+    }
+    fn now_minute_ms(&self) -> i64 {
+        App::now_minute_ms(self)
+    }
+    fn now_second_ms(&self) -> i64 {
+        App::now_second_ms(self)
+    }
     fn reduced_motion(&self) -> bool {
         *self.appearance_state.reduced_motion
     }
@@ -111,10 +120,13 @@ impl session_view::TimelineHost for App {
         rune::Tracked::untracked(&self.transcripts).get(session)
     }
     fn transcript_version(&self, session: &str) -> Option<u64> {
-        Some(self.family_transcript_version(session).1)
+        Some(self.own_transcript_version(session))
     }
     fn transcript_changed_from(&self, session: &str, since: u64) -> Option<usize> {
         App::transcript_changed_from(self, session, since)
+    }
+    fn transcript_source_id(&self) -> u64 {
+        u64::from(rune::Tracked::id(&self.transcripts))
     }
     fn session_directory(&self, session: &str) -> Option<&str> {
         self.session(session).map(|i| i.directory.as_str())
@@ -399,6 +411,9 @@ impl session_view::TimelineHost for App {
     }
     fn turn_tail_extra(&self, p: &palette::Pal, session: &str, lane: bool) -> Option<rune::El> {
         background::hint(self, p, session, lane)
+    }
+    fn turn_tail_extra_version(&self, session: &str) -> u64 {
+        background::hint_version(self, session)
     }
     fn message_footer(&self, p: &palette::Pal, info: &session_view::timeline::MessageFooterInfo<'_>) -> Vec<rune::El> {
         plugin_host::message_footer_slots(self, p, info)

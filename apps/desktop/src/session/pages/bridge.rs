@@ -62,10 +62,10 @@ impl App {
         let id = page.key.id.clone();
         match &page.read_of {
             ReadOf::One => {
-                if let Some(t) = self.transcript_edits.get_mut(&mut self.transcripts, &id) {
+                self.transcript_edits.edit(&mut self.transcripts, &id, |t| {
                     let from = t.merge_from(page.messages.clone());
-                    self.transcript_edits.touched(from);
-                }
+                    ((from != usize::MAX).then_some(from), ())
+                });
             }
             ReadOf::Before(cursor) if self.pages.bridges.get(&id).is_some_and(|h| h.awaits(cursor)) => {
                 let Some(held) = self.pages.bridges.remove(&id) else { return };
@@ -123,7 +123,7 @@ impl App {
                 if replace {
                     // Older pages continue above the last one read; the timeline is at its end.
                     self.step_history(&id, HistoryEvent::Replaced { cursor: above }, tx);
-                    session_view::jump::settle(self, tx);
+                    if self.route == crate::Route::here(id.clone()) { session_view::jump::settle(self, tx); }
                 }
                 self.read_unsettled(&page);
             }
@@ -136,7 +136,7 @@ impl App {
     fn read_unsettled(&self, page: &Page) {
         let (Some(pool), Some(t), Some(first)) = (&self.pages.pool, self.transcripts.get(&page.key.id), page.messages.first()) else { return };
         for m in t.messages.iter().filter(|m| m.id() < first.id() && unsettled(m)).take(REFRESH) {
-            pool.enqueue(Job { key: page.key.clone(), cursor: Some(m.id().to_owned()), limit: 1, foreground: false, one: true });
+            pool.enqueue(Job { epoch: 0, key: page.key.clone(), cursor: Some(m.id().to_owned()), limit: 1, foreground: false, one: true });
         }
     }
 }

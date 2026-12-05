@@ -97,6 +97,10 @@ use rune::AppSpec;
 
 pub use app::{App, Source, TabStatus};
 pub(crate) use app::{FIXTURE, arg, attended, auto_focus_composer, flag, harness_writes, headless, realtime};
+
+#[cfg(feature = "frame-profile")]
+#[path = "shell/diag/tab_profile.rs"]
+mod tab_profile;
 pub use shell::nav::route::Route;
 pub use shell::panels;
 pub use surfaces::automations;
@@ -263,6 +267,8 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             // selection, link, and pop-up menus with the app's themed drawn popup menu.
             .on_popup_menu(popup::on_rune_popup_menu)
             .on_open_url(deep_links::open)
+            // A sleep stops the window's clock but not the wall's: snoozed tabs re-check on wake.
+            .on_power(tabs::snooze::on_power)
             // The page's server's copy of the session data moves into the window whose turn it is.
             .turn_scope(servers::runtime::enter, servers::runtime::leave)
             .on_modifiers(view::home_modifiers)
@@ -405,6 +411,11 @@ pub fn run_native() {
         return launch::trace::finish(0);
     }
     storage::claimed();
+    #[cfg(feature = "frame-profile")]
+    if flag("--profile-tabs") {
+        tab_profile::run();
+        return;
+    }
     // Start/discover the local OpenCode background service (`servers::sidecar`, official
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`).
     if !headless() && !drive {

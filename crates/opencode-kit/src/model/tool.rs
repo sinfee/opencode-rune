@@ -106,7 +106,7 @@ pub(super) fn shell_step(id: &str, m: &Value) -> super::Assistant {
             input,
             files: Vec::new(),
             metadata,
-        }],
+        }].into(),
         ..Default::default()
     }
 }

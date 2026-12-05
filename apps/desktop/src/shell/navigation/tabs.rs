@@ -25,7 +25,7 @@ pub fn visible_uids(s: &App) -> Vec<String> {
     let unpinned: Vec<&Tab> = s
         .tabs
         .iter()
-        .filter(|t| s.tab_visible(t) && !pins::holds(s, t))
+        .filter(|t| s.tab_in_strip(t) && !pins::holds(s, t))
         .collect();
     let group_ids: HashSet<&str> = doc.groups.iter().map(|g| g.id.as_str()).collect();
     for g in &doc.groups {
@@ -64,7 +64,7 @@ pub fn vertical(s: &App, p: &Pal) -> El {
         .tabs
         .iter()
         .enumerate()
-        .filter(|(_, t)| s.tab_visible(t) && !pins::holds(s, t))
+        .filter(|(_, t)| s.tab_in_strip(t) && !pins::holds(s, t))
         .collect();
 
     let mut body = col().key("nav-tabs-side").w_full().gap(8.0);
@@ -117,7 +117,7 @@ pub fn vertical(s: &App, p: &Pal) -> El {
             .child(spacer());
         let mut block = col().key(format!("nav-tabgrp-{}", g.id)).w_full().gap(2.0).child(hdr);
         if !collapsed {
-            block = block.child(tab_strip::section_strip(s, p, &format!("nav-tabgrp-strip-{}", g.id), &indices, false));
+            block = block.child(sized_strip(s, p, &format!("nav-tabgrp-strip-{}", g.id), &indices));
         }
         body = body.child(block);
     }
@@ -133,13 +133,38 @@ pub fn vertical(s: &App, p: &Pal) -> El {
         .map(|(i, _)| *i)
         .collect();
     if !ungrouped.is_empty() {
-        body = body.child(tab_strip::section_strip(s, p, "nav-tabs-ungrouped", &ungrouped, false));
+        body = body.child(sized_strip(s, p, "nav-tabs-ungrouped", &ungrouped));
     } else if doc.groups.is_empty() && pins::visible_items(s).is_empty() {
         body = body.child(
             row().key("nav-tabs-empty").w_full().py(24.0).center().child(text(t!("navigation.empty.title")).font(GROUP_HEAD).color(p.faint)),
         );
     }
-    opencode_ui::scroller::scroller("nav-tabs-scroll").hidden(col().w_full().grow(1.0).shrink().min_h(0.0), body)
+    let viewport = col()
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
+            tx.live_only();
+            s.strip_laid_out(r);
+        });
+    opencode_ui::scroller::scroller("nav-tabs-scroll").hidden(viewport, body)
+}
+
+/// Wraps a vertical `section_strip` in a height matching its measured `{key}-list` content.
+/// Vertical `TabStrip` nests its rows inside a `grow(1.0).min_h(0.0).scroll(...)` viewport, which
+/// collapses to 0 pt inside an outer auto-height scroll container (`nav-tabs-scroll`) unless its
+/// parent supplies an explicit height (matching `pinned_area::side_tabs`).
+fn sized_strip(s: &App, p: &Pal, key: &str, indices: &[usize]) -> El {
+    let list_key = format!("{key}-list");
+    // 28 pt row + 3 pt vertical gap between rows + 16 pt default bottom scroll-fade padding.
+    let fallback = (indices.len() as f32 * 31.0 - 3.0).max(0.0) + 16.0;
+    let h = rune::memo::layout_with(&list_key, |r| r[3]).filter(|&h| h > 0.0).unwrap_or(fallback);
+    col()
+        .key(format!("{key}-box"))
+        .w_full()
+        .h(h)
+        .child(tab_strip::section_strip(s, p, key, indices, false))
 }
 
 /// Ordered horizontal tab indices + divider breaks for New navigation top-tabs mode.
@@ -150,7 +175,7 @@ pub fn horizontal_strip_indices(s: &App, p: &Pal) -> (Vec<usize>, tab_strip::Sec
         .tabs
         .iter()
         .enumerate()
-        .filter(|(_, t)| s.tab_visible(t) && !pins::holds(s, t))
+        .filter(|(_, t)| s.tab_in_strip(t) && !pins::holds(s, t))
         .collect();
     let mut shown = Vec::new();
     let mut sections = tab_strip::Sections::default();

@@ -1,27 +1,27 @@
 {
-  "generated_at": "2026-12-04",
+  "generated_at": "2026-12-05",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "3dad49dbcaa90c57ed5c1f1df497c8a5e4b4d3a8",
+  "upstream_head": "612bedeb7509a2ce7e52a97457e4ef2af9babe5a",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "630916ecc7",
-  "post_1114_commit_count": 1248,
-  "post_1114_in_ledger": 443,
-  "post_1114_skipped": 805,
+  "rune_desktop_head": "54fae3a4f1",
+  "post_1114_commit_count": 1364,
+  "post_1114_in_ledger": 467,
+  "post_1114_skipped": 897,
   "post_1114_skipped_breakdown": {
-    "test-only": 53,
-    "ci-bench-deps": 43,
-    "docs-site-data": 128,
-    "tui-only": 44,
-    "cli-acp-only": 41,
-    "server-core-ai-codemode-internal": 496
+    "test-only": 60,
+    "ci-bench-deps": 47,
+    "docs-site-data": 133,
+    "tui-only": 48,
+    "cli-acp-only": 53,
+    "server-core-ai-codemode-internal": 556
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 464,
+  "total_ledger_rows": 488,
   "status_counts": {
-    "have it": 343,
-    "not applicable": 119,
+    "have it": 362,
+    "not applicable": 124,
     "differs on purpose": 1,
     "partly": 1,
     "missing": 0
@@ -12042,6 +12042,727 @@
       "status": "not applicable",
       "rune_files": [],
       "status_evidence": "Server-side JS/TS @opencode/plugin host and SDK surface only; Rune desktop does not host or run server plugins.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-444",
+      "window": "post-1120",
+      "pr": 68152,
+      "sha": "8036fccf0b",
+      "title": "fix(session-ui): space subagent reports evenly between tool groups",
+      "merged": "2026-12-03",
+      "packages": [
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/session-ui/src/timeline/projection.ts",
+        "packages/session-ui/src/timeline/session-timeline-row.tsx",
+        "packages/session-ui/src/timeline-next/lab/session-replay.ts"
+      ],
+      "summary": "Adds spaceUnderReports in the legacy timeline projection so AssistantPart rows after synthetic report notices take content spacing and updates ungrouped synthetic notice padding to pt-4, plus adds a reportsBetweenTools replay scenario in timeline-next lab.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/timeline/rhythm.rs",
+        "crates/session-view/src/timeline/span.rs",
+        "crates/session-view/src/turns/mod.rs",
+        "crates/opencode-runtime/src/detail.rs",
+        "crates/session-view/src/turn_errors.rs"
+      ],
+      "status_evidence": "[verified-hunks] Holds by construction in Rune's New Timeline rhythm (official only patched legacy packages/session-ui/src/timeline/ plus a lab replay scenario with zero production timeline-next changes): subagent reports fold into Block::Subagent (turns/mod.rs:318-321) or Notice/PendingNotice with Edges { who: Agent, item: Line, top: 6.0, bottom: 6.0, assistant_part: true } (rhythm.rs:179,214,219-220), giving symmetric M (20.0 pt) gaps above and below Block::Group/Block::Calls (including at page start and before grouped script-led groups), separate script notices get symmetric L (32.0 pt) via Who::Event (rhythm.rs:216), and dividers return None from edges_of (rhythm.rs:213) keeping their own room.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-445",
+      "window": "post-1120",
+      "pr": 68180,
+      "sha": "19c015467a",
+      "title": "fix(app): stop reading the Console workspace from provider names",
+      "merged": "2026-12-04",
+      "packages": [
+        "app",
+        "tui",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/app/src/composer/model-label.ts",
+        "packages/app/src/providers/catalog/console.ts",
+        "packages/app/src/providers/catalog/console-settle.ts",
+        "packages/app/src/providers/connect/controller.ts",
+        "packages/app/src/providers/connect/dialog-machine.ts",
+        "packages/app/src/providers/models/picker-sections.ts",
+        "packages/app/src/providers/models/select-dialog.tsx",
+        "packages/app/src/settings/providers/providers.tsx"
+      ],
+      "summary": "Stops parsing Console workspace prefixes and suffixes out of provider display names across model picker, connect dialog, composer labels, and Settings, displaying provider names verbatim as sent by the server.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/session/composer/pickers/mod.rs",
+        "apps/desktop/src/shell/view/composer.rs",
+        "crates/session-view/src/pickers/dialog.rs",
+        "crates/session-view/src/pickers/host.rs",
+        "crates/session-view/src/pickers/mod.rs",
+        "crates/session-view/src/pickers/workspace.rs",
+        "features/connect/src/run.rs",
+        "features/connect/src/steps/models.rs",
+        "features/settings/src/pages/models.rs",
+        "features/settings/src/pages/providers.rs"
+      ],
+      "status_evidence": "PR #2385 (dev 0720bc415c) removes all \" / OpenCode\" suffix and \"<workspace> / \" prefix parsing across pickers, connect dialog, composer chip folding, and Settings Models/Providers, identifying OpenCode-integration providers by integration ID only and reading the workspace label from /integration credentials; follow-up PR #2386 (dev eb3dc4be65) updates console_loaded to wait on the active OpenCode credential rather than workspace providers or paid models.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-446",
+      "window": "post-1120",
+      "pr": 68026,
+      "sha": "d21a411cdd",
+      "title": "fix(app): keep focused question answers on Ctrl+Enter",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/session-question-dock-classic.tsx"
+      ],
+      "summary": "Guards enterAnswer() in the New question UI so activeOption() is only committed when the options listbox itself has focus, preventing Ctrl+Enter from the Next button while hovering a preset from overwriting a typed or chosen answer.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/question/composer.rs",
+        "crates/session-view/src/dock/question/classic.rs"
+      ],
+      "status_evidence": "[verified-hunks] Already enforced in PR #2199 (dev 205367cd8a): composer.rs:638-649 (enter_answer) sets in_list only when tx.focused() starts with \"q-options-\" or \"q-opt-\" (or unfocused with no typed answer), so Ctrl+Enter/Cmd+Enter from q-next, q-dismiss, q-seg-*, q-input, or unfocused with a typed answer skips select() and calls next() directly; classic.rs:490-494 also calls next() directly on advance(ev).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-447",
+      "window": "post-1120",
+      "pr": 68250,
+      "sha": "1f6c458b03",
+      "title": "fix(app): show the scrollbar on the permission dock's command list",
+      "merged": "2026-12-04",
+      "packages": [
+        "session-ui",
+        "app"
+      ],
+      "main_files": [
+        "packages/session-ui/src/components/message-part.css"
+      ],
+      "summary": "Removes hidden-scrollbar rules on permission-patterns and styles its thumb visible at rest (--v2-border-border-muted, darkening to --v2-border-border-strong on hover/active) whenever the permission dock's command list overflows 240 px.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/scroller.rs",
+        "crates/session-view/src/dock/permission.rs"
+      ],
+      "status_evidence": "PR #2407 (dev b31862ac58) adds Scroller::always_visible forwarding ScrollBarStyle::always_visible into native_bar with dynamic 8 pt overflow gutter, and switches permission-patterns from .hidden(...) to .always_visible().build::<S>(...).",
+      "depends_on": "UP-431 (#68043)",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-448",
+      "window": "post-1120",
+      "pr": 68197,
+      "sha": "21efffbd9c",
+      "title": "fix(app): paste rich text as text when the clipboard also carries an image",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/composer/editor/interaction.ts"
+      ],
+      "summary": "Treats clipboards containing both text/plain and text/rtf (as Word, Excel, and other Office apps place beside a rendered image) as text pastes rather than image attachments while keeping browser Copy image (text/plain + text/html without RTF) as image attachments.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/composer/attachments.rs"
+      ],
+      "status_evidence": "PR #2409 (dev 0eeafbd65d) adds is_rich_text_paste checking !content.text().is_empty() and either content.rtf().is_some() or offered_types() containing text/rtf or application/rtf, returning false at the top of attachments::paste so both focused .on_input_paste and type_to_compose paste text.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-449",
+      "window": "post-1120",
+      "pr": 68150,
+      "sha": "e8b0c74e87",
+      "title": "feat(server): read files on paired machines",
+      "merged": "2026-12-04",
+      "packages": [
+        "server",
+        "core",
+        "protocol",
+        "client",
+        "util"
+      ],
+      "main_files": [
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/client.ts",
+        "packages/protocol/src/groups/machine.ts",
+        "packages/util/src/path.ts"
+      ],
+      "summary": "Adds server endpoints GET /api/experimental/machine/file/read (with ETag/Range streaming) and GET /api/experimental/machine/file/list, client bindings, and @opencode/util/path machine-path helpers.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client/machine_files.rs",
+        "crates/opencode-kit/src/machine_path.rs"
+      ],
+      "status_evidence": "PR #2358 (dev 4948117e4b) adds machine-path parsing (crates/opencode-kit/src/machine_path.rs) and GET /api/experimental/machine/file/{read,list} client support (crates/opencode-kit/src/client/machine_files.rs).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-450",
+      "window": "post-1120",
+      "pr": 68151,
+      "sha": "511936582b",
+      "title": "feat(app): open machine paths in messages",
+      "merged": "2026-12-04",
+      "packages": [
+        "app",
+        "gui-plugins",
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/server/api.ts",
+        "packages/app/src/runtime/server/image.ts",
+        "packages/app/src/workspaces/files/model.tsx",
+        "packages/app/src/workspaces/files/path.ts",
+        "packages/gui-plugins/src/file/renderer.tsx",
+        "packages/gui-plugins/src/file/resolve-link.ts",
+        "packages/session-ui/src/components/markdown-image.ts"
+      ],
+      "summary": "Recognizes paired-machine paths (<machine>:<path>) in message links, inline code, markdown images, and file previews, checking existence via machine file list and reading/streaming through the machine file read endpoint.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/surfaces/files/mod.rs",
+        "apps/desktop/src/surfaces/files/reply.rs",
+        "crates/session-view/src/images/markdown.rs",
+        "features/files/src/code_paths.rs",
+        "features/files/src/data.rs",
+        "features/files/src/links.rs",
+        "features/files/src/ops.rs",
+        "features/files/src/video.rs",
+        "features/files/src/viewer/toolbar.rs"
+      ],
+      "status_evidence": "PR #2358 (dev 4948117e4b) recognizes Link::Machine in message links, inline code, reply images, videos, and file viewer, checking existence via machine/file/list and reading/streaming through machine/file/read.",
+      "depends_on": "UP-449 (#68150)",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-451",
+      "window": "post-1120",
+      "pr": 68171,
+      "sha": "a0a2acde0e",
+      "title": "fix(app): load only unarchived sessions into the Inbox index",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/titlebar/inbox-model.ts"
+      ],
+      "summary": "Passes archived: false on the Inbox session index query so recently archived sessions do not fill the page and crowd unarchived sessions out of Inbox Recent.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client/worker.rs",
+        "apps/desktop/src/session/inbox/model.rs"
+      ],
+      "status_evidence": "[verified-hunks] Already enforced in PR #2219 (dev f80bd1be4d): crates/opencode-kit/src/client/worker.rs:38 defines SESSION_INDEX_PATH = \"/api/session?parentID=null&archived=false&order=desc&limit=500\" (used by worker.rs:626, boot.rs:261, apps/web/index.html:269 feeding Inbox), while Inbox's collapsed Archived section fetches archived=true separately at apps/desktop/src/session/inbox/model.rs:618; 0 root-session index queries omit archived=false.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-452",
+      "window": "post-1120",
+      "pr": 68275,
+      "sha": "8befdccc73",
+      "title": "fix(app): remember the vertical tabs sidebar's width",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/shell.tsx",
+        "packages/app/src/shell/state/layout.tsx"
+      ],
+      "summary": "Persists the vertical tabs sidebar's width under layout.tabsSidebarWidth (default 240 px) apart from stale legacy layout.sidebar.width.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/restore/src/lib.rs",
+        "features/restore/src/persist.rs"
+      ],
+      "status_evidence": "PR #2413 (dev 6b5ffd58bb) restores finite layout.tabsSidebarWidth clamped to [136, 640] in features/restore/src/lib.rs and persists layout.tabsSidebarWidth in features/restore/src/persist.rs while updating only layout.sidebar.opened.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-453",
+      "window": "post-1120",
+      "pr": 68281,
+      "sha": "8b9000c6e5",
+      "title": "fix(client): report startup failures when stderr stays open",
+      "merged": "2026-12-04",
+      "packages": [
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/service-contender.ts"
+      ],
+      "summary": "Stops waiting indefinitely for stderr pipe EOF after a failed background service contender exits, capping the post-exit stderr drain at 100 ms so descendants inheriting stderr do not suppress startup failure errors.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/service.rs"
+      ],
+      "status_evidence": "PR #2415 (dev 8198bb9f03) adds STDERR_DRAIN (100 ms) and Contender::stderr_eof so failed contender exits wait up to 100 ms or until EOF before reaping stderr_text(), while clean exits and normal EOF reap immediately.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-454",
+      "window": "post-1120",
+      "pr": 68277,
+      "sha": "b2f1864f33",
+      "title": "feat(desktop): add a setting to turn off automatic update checks",
+      "merged": "2026-12-04",
+      "packages": [
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/gui-plugins/src/updater/contract.ts",
+        "packages/gui-plugins/src/updater/i18n/en.ts",
+        "packages/gui-plugins/src/updater/machine.ts",
+        "packages/gui-plugins/src/updater/main.ts",
+        "packages/gui-plugins/src/updater/section.tsx"
+      ],
+      "summary": "Adds an opt-out Check for updates automatically setting under Settings > Preferences > Updates (default true) that suppresses scheduled launch and 10-minute background checks while keeping manual checks working.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "features/updater/src/lib.rs",
+        "features/updater/src/service.rs",
+        "apps/desktop/src/surfaces/updater.rs",
+        "apps/desktop/src/dialogs/settings/updater_fallback.rs",
+        "plugins/updater/plugin.toml",
+        "plugins/updater/locales/en.json",
+        "plugins/updater/init.js",
+        "plugins/updater/view.js"
+      ],
+      "status_evidence": "PR #2416 (dev 89fc19b52c) adds AUTO_CHECK_PREF (default true), gates Message::Tick in UpdaterService::poll, syncs plugin.updater/autoCheck via sync_auto_check_pref, and adds the settings-auto-check switch in plugins/updater and updater_fallback.rs.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-455",
+      "window": "post-1120",
+      "pr": 68047,
+      "sha": "c5146b7d5e",
+      "title": "feat(app): turn on the New question UI in every build",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/session/requests/session-question-dock-classic.tsx",
+        "packages/app/src/settings/experimental/experimental.tsx",
+        "packages/app/src/settings/general/general.tsx",
+        "packages/app/src/settings/model.tsx",
+        "packages/app/src/settings/search-catalog.ts"
+      ],
+      "summary": "Enables the New question UI by default in every build, switches its footer button to a labelled normal-size Next/Send button, makes single-choice clicks and number keys commit immediately, uses Enter to send, and hides the classic submit-key setting while active.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/shell/view/composer.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "crates/session-view/src/dock/question/composer.rs",
+        "features/settings/src/pages/general.rs",
+        "features/settings/src/prefs.rs",
+        "features/settings/src/search/mod.rs"
+      ],
+      "status_evidence": "PR #2418 (dev 4ee7f3e484) turns question_composer_available() on in every build with default true, hides settings-question-submit-key in General settings and search while active, replaces the footer icon button with a labelled 28 pt Next/Send button, commits single-choice options on click or 1..9, fixes composer submit key to Enter, and updates the description copy.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-456",
+      "window": "post-1120",
+      "pr": 68288,
+      "sha": "bff29f1643",
+      "title": "fix(desktop): keep an update already staged instead of unpacking it on every start",
+      "merged": "2026-12-04",
+      "packages": [
+        "desktop"
+      ],
+      "main_files": [
+        "packages/desktop/resources/windows/installer.nsh"
+      ],
+      "summary": "Updates Electron's Windows NSIS --stage preInit macro to check whether the target update directory is already unpacked and exit 0 without deleting and re-extracting staged.7z on every start.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "features/updater/src/windows.rs",
+        "features/updater/src/windows/receipt.rs"
+      ],
+      "status_evidence": "[verified-hunks] Holds by construction in Rune's native Windows folder-swap updater (zero NSIS .nsh files): sweep() (features/updater/src/windows.rs:637-704) preserves the active staged .ready-* folder via keep_ready, and Windows::stage() (windows.rs:191-213) checks receipt::staged_dir_if_matches() first and reuses the matching staged directory via verify_quick() without re-downloading or re-unpacking.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-457",
+      "window": "post-1120",
+      "pr": 68276,
+      "sha": "671816d096",
+      "title": "fix(desktop): download update deltas one byte range at a time",
+      "merged": "2026-12-04",
+      "packages": [
+        "desktop"
+      ],
+      "main_files": [
+        "packages/desktop/electron-builder.config.ts",
+        "packages/desktop/script/pack.ts"
+      ],
+      "summary": "Sets useMultipleRangeRequest: false in electron-builder publish configs and serializes all publish fields into resources/app-update.yml so electron-updater requests one byte range per request.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Electron electron-builder / electron-updater app-update.yml multi-range blockmap workaround only; Rune downloads whole ocpatch-v1 delta files and archives via a single plain GET in features/updater/src/engine.rs:207-253 with zero Range/blockmap requests.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-458",
+      "window": "post-1120",
+      "pr": 68315,
+      "sha": "00f645303a",
+      "title": "feat(core): filter the blob list by mime type",
+      "merged": "2026-12-04",
+      "packages": [
+        "core",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/blob-store.ts",
+        "packages/protocol/src/groups/blob.ts",
+        "packages/client/src/effect/api/api.ts",
+        "packages/client/src/promise/generated/client.ts"
+      ],
+      "summary": "Adds an optional mime prefix query parameter to GET /api/experimental/blob and regenerates the OpenAPI/TypeScript client bindings.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side GET /api/experimental/blob mime query filter and generated TypeScript client bindings only; Rune desktop does not call the blob list endpoint.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-459",
+      "window": "post-1120",
+      "pr": 68279,
+      "sha": "b554ad2ded",
+      "title": "feat(server): signed ticket URLs for machine file media",
+      "merged": "2026-12-04",
+      "packages": [
+        "server",
+        "protocol",
+        "client",
+        "app"
+      ],
+      "main_files": [
+        "packages/protocol/src/groups/machine.ts",
+        "packages/app/src/runtime/server/api.ts",
+        "packages/app/src/workspaces/files/content-machine.ts",
+        "packages/app/src/workspaces/files/model.tsx"
+      ],
+      "summary": "Adds POST /api/experimental/machine/file/ticket issuing short-lived signed read URLs for paired-machine media on password-protected servers, probes the URL with HEAD, falls back to download on error, and marks streamed content stale 60 s before expiry.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/client.rs",
+        "crates/opencode-kit/src/client/machine_files.rs",
+        "features/files/src/ops.rs",
+        "features/files/src/video.rs"
+      ],
+      "status_evidence": "PR #2438 (dev b04a9cefee) adds MachineFileTicket, Server::server_relative_url, Server::machine_file_ticket, and Server::head_ticket_ok, streams password-protected paired-machine videos via AuthVideoSource::Stream with fallback to TempMediaFile, and marks FileVideo stale 60 s before expiry for refresh on next ensure_file.",
+      "depends_on": "UP-449 (#68150), UP-450 (#68151)",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-460",
+      "window": "post-1120",
+      "pr": 68139,
+      "sha": "01c3c3ffb4",
+      "title": "fix(app): keep the shown permission request when another arrives",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/requests/model.ts",
+        "packages/app/src/session/requests/session-request-tree.ts"
+      ],
+      "summary": "Passes the currently shown permission request ID into sessionPermissionRequest so a newly arriving permission in an earlier session of the tree cannot replace the shown request until it is resolved, filtered out, or outside the tree.",
+      "size": "XS",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/permission.rs",
+        "crates/session-view/src/dock/question/mod.rs",
+        "apps/desktop/src/kernel.rs"
+      ],
+      "status_evidence": "[verified-hunks] Already enforced in PR #2334 (dev 733edc940): crates/session-view/src/dock/permission.rs:46-87,116-167 (QueueState::Showing, step, queue, sync, active) pins the active request_id for the viewed session while it remains in the tree-scoped, non-replied, !auto_accept||required queue, reconciled in apps/desktop/src/kernel.rs:494 and Dock::forget (dock/question/mod.rs:74-76).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-461",
+      "window": "post-1120",
+      "pr": 68280,
+      "sha": "ad928cbdde",
+      "title": "feat(server): read workspace files through the machine file routes",
+      "merged": "2026-12-04",
+      "packages": [
+        "server",
+        "protocol",
+        "util"
+      ],
+      "main_files": [
+        "packages/protocol/src/groups/machine.ts",
+        "packages/server/src/handlers/machine.ts",
+        "packages/util/src/path.ts"
+      ],
+      "summary": "Extends machine-path parsing and machine file routes to accept workspace IDs (wrk_*) alongside paired machine names and rejects malformed leading double-slash or single-backslash paths.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/machine_path.rs"
+      ],
+      "status_evidence": "PR #2435 (dev 25f29410f4) aligns crates/opencode-kit/src/machine_path.rs to all 51 shared machine-paths.json cases, supporting wrk_* workspace paths and rejecting leading double-slash/backslash paths.",
+      "depends_on": "UP-449 (#68150)",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-462",
+      "window": "post-1120",
+      "pr": 68341,
+      "sha": "da20b4ea55",
+      "title": "feat(tui): render inline and display Markdown math",
+      "merged": "2026-12-04",
+      "packages": [
+        "tui",
+        "latex",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/latex/src/inline.ts",
+        "packages/latex/src/layout.ts",
+        "packages/latex/src/plugin.ts",
+        "packages/plugin/src/tui/context.ts",
+        "packages/tui/src/ui/inline-math.ts"
+      ],
+      "summary": "Adds inline and display terminal Unicode/ASCII LaTeX math rendering to packages/latex and wires it into the TUI markdown renderer and @opencode/plugin TUI context.",
+      "size": "M",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "TUI terminal Unicode/ASCII math plugin (packages/latex + packages/tui + packages/plugin/src/tui) only; Rune desktop already renders inline and display LaTeX math natively via rune-kit::math.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-463",
+      "window": "post-1120",
+      "pr": 67274,
+      "sha": "5f088f1f6a",
+      "title": "fix(app): correct Korean mistranslations and unify terms",
+      "merged": "2026-12-04",
+      "packages": [
+        "app",
+        "ui",
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/ko.ts",
+        "packages/ui/src/i18n/ko.ts",
+        "packages/gui-plugins/src/browser/i18n/ko.ts",
+        "packages/gui-plugins/src/context/i18n/ko.ts",
+        "packages/gui-plugins/src/debug/i18n/ko.ts",
+        "packages/gui-plugins/src/details/i18n/ko.ts",
+        "packages/gui-plugins/src/file/i18n/ko.ts",
+        "packages/gui-plugins/src/review/i18n/ko.ts",
+        "packages/gui-plugins/src/ssh/i18n/ko.ts",
+        "packages/gui-plugins/src/terminal/i18n/ko.ts",
+        "packages/gui-plugins/src/updater/i18n/ko.ts",
+        "packages/gui-plugins/src/wsl/i18n/ko.ts"
+      ],
+      "summary": "Corrects Korean mistranslations and unifies terminology across app, UI, and 10 GUI plugin Korean i18n catalogs.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-i18n/locales/official/ko.json",
+        "plugins/browser/locales/ko.json",
+        "plugins/context/locales/ko.json",
+        "plugins/debug/locales/ko.json",
+        "plugins/details/locales/ko.json",
+        "plugins/file/locales/ko.json",
+        "plugins/review/locales/ko.json",
+        "plugins/ssh/locales/ko.json",
+        "plugins/terminal/locales/ko.json",
+        "plugins/updater/locales/ko.json",
+        "plugins/wsl/locales/ko.json"
+      ],
+      "status_evidence": "PR #2446 (dev 3b54d2762c) syncs 366 updated Korean strings into crates/opencode-i18n/locales/official/ko.json and 62 updated strings across all 10 built-in GUI plugin ko.json catalogs (+428/-428, 0 placeholder mismatches).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-464",
+      "window": "post-1120",
+      "pr": 68168,
+      "sha": "d1a5bd4fec",
+      "title": "feat(core): suspend running Code Mode scripts on a planned handoff",
+      "merged": "2026-12-04",
+      "packages": [
+        "core",
+        "server",
+        "client",
+        "schema",
+        "cli-rs"
+      ],
+      "main_files": [
+        "packages/client/src/pty-handoff.ts",
+        "packages/cli-rs/crates/service/src/handoff.rs",
+        "packages/core/src/codemode/tool.ts",
+        "packages/server/src/handlers/persistent-pty-handoff.ts"
+      ],
+      "summary": "Suspends running Code Mode scripts during a planned background service handoff and raises the client persistent PTY handoff request timeout floor to 3 seconds.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/workspace/servers/sidecar/pty_handoff.rs"
+      ],
+      "status_evidence": "PR #2454 (dev bd5a2152e0) adds HANDOFF_TIMEOUT = Duration::from_secs(3) and passes timeout.max(HANDOFF_TIMEOUT) to POST /api/experimental/persistent-pty/handoff in apps/desktop/src/workspace/servers/sidecar/pty_handoff.rs, keeping fallback /shutdown on the regular request timeout.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-465",
+      "window": "post-1120",
+      "pr": 68381,
+      "sha": "a141aa463b",
+      "title": "fix(app): preserve special characters and clean up timers for machine files",
+      "merged": "2026-12-04",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/workspaces/files/path.ts",
+        "packages/app/src/workspaces/files/model.tsx",
+        "packages/app/src/workspaces/files/path.test.ts"
+      ],
+      "summary": "Preserves #, ?, %XX, and POSIX literal backslashes in paired-machine file paths, handles POSIX/Windows parent splitting and case-insensitive Windows matching for machine file existence checks, and anchors signed read URL expiry to the server HTTP Date header with timer cleanup.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-search/src/file_rank.rs",
+        "crates/opencode-kit/src/machine_path.rs",
+        "crates/opencode-kit/src/client/machine_files.rs",
+        "features/files/src/code_paths.rs",
+        "features/files/src/links.rs",
+        "features/files/src/video.rs",
+        "apps/desktop/src/surfaces/files/reply.rs"
+      ],
+      "status_evidence": "PR #2458 (dev 82b07829de) keeps paired-machine paths verbatim in document_path, links::machine (#L-only stripping), and inline-code reply links; adds MachineFile/split_file/matches_entry for POSIX/Windows machine_file_exists; and parses HTTP Date in head_ticket for a lazy monotonic Instant expiry deadline on FileVideo.",
+      "depends_on": "UP-459",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-466",
+      "window": "post-1120",
+      "pr": 68027,
+      "sha": "c3794f2401",
+      "title": "fix(sdk): filter RPC event subscriptions by type upstream",
+      "merged": "2026-12-05",
+      "packages": [
+        "client"
+      ],
+      "main_files": [
+        "packages/client/src/effect/rpc.ts",
+        "packages/client/src/promise/rpc.ts",
+        "packages/client/test/promise.test.ts"
+      ],
+      "summary": "Passes { types: [type] } into upstream event subscriptions for Effect and Promise RPC clients so unrelated events do not fill a subscriber queue.",
+      "size": "S",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] TypeScript @opencode/client SDK only (packages/client/src/{effect,promise}/rpc.ts + promise.test.ts); Rune desktop has no TypeScript SDK and its shared Rust EventHub::subscribe_to(ty, wake) (crates/opencode-kit/src/client/hub.rs:105-107, Sub::wants at hub.rs:38-40, peer::subscribe_to at apps/desktop/src/surfaces/browser/rpc/express.rs:35) already filters by exact event type before queuing.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-467",
+      "window": "post-1120",
+      "pr": 68396,
+      "sha": "612bedeb75",
+      "title": "chore(release): v2.4.5",
+      "merged": "2026-12-05",
+      "packages": [
+        "app",
+        "desktop",
+        "client",
+        "ui",
+        "session-ui",
+        "gui-plugins"
+      ],
+      "main_files": [
+        "CHANGELOG.md",
+        "bun.lock",
+        "package.json",
+        "packages/app/package.json",
+        "packages/desktop/package.json",
+        "packages/client/package.json"
+      ],
+      "summary": "Version bump release commit for official v2.4.5 updating package.json manifests, bun.lock, and CHANGELOG.md with zero code changes.",
+      "size": "XS",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Release version bump and CHANGELOG.md commit only; zero runtime or UI code changed.",
       "depends_on": "none",
       "risks": "none",
       "workstream": "N/A"
