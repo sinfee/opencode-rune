@@ -38,9 +38,9 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
         "Http" => {
             let stash = vmx.half.bytes_stash.clone();
             let v_vm = vmx.clone();
-            let raw_fetch = ctx.async_fn("Http.FetchAsync", move |ctx, args, done| {
-                fetch(ctx, args, done, &stash, v_vm.vm.get()).map_err(|e| e.to_val(ctx))
-            });
+            let raw_fetch = opencode_plugin_runtime::js::tracked_async_fn(ctx, "Http.FetchAsync", move |ctx, args, done| {
+                fetch(ctx, args, done, &stash, v_vm.vm.get())
+            })?;
 
             let stash = vmx.half.bytes_stash.clone();
             let take = ctx.new_local_fn("take_http_bytes", move |ctx, args| {
@@ -315,7 +315,7 @@ fn finish_server_request(
     if m == "GET" && !custom {
         let answer = srv
             .get_text_ready(path)
-            .map(|text| (serde_json::from_str::<serde_json::Value>(&text).ok(), text))
+            .map(|text| (opencode_kit::json::from_str::<serde_json::Value>(&text).ok(), text))
             .map_err(|e| e.to_string());
         done.complete(match answer {
             Ok((json, text)) => map([

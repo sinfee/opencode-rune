@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 use opencode_runtime::composer_mode::Mode;
 use opencode_ui::scroller::Place;
 
-use crate::{ContextFile, OrganizeState, Restore, RestoreRoute, RestoreTab, StorageNotice, places};
+use crate::{ContextFile, OrganizeState, Restore, RestoreRoute, RestoreTab, RestoreVersions, StorageNotice, places};
 
 /// Object-safe host boundary for window restoration, composer draft parking and blob persistence,
 /// timeline places, boot previews, offline transcript copies, and draft undo history.
@@ -28,6 +28,12 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn restore(&self) -> &Restore;
     /// Per-window restoration state (tracked write — callers only invoke when mutating).
     fn restore_mut(&mut self) -> &mut Restore;
+    /// Read-only monotonic version tuple of all inputs persisted by [`crate::poll_restore`].
+    /// Returning `Some` replaces per-frame collection hashing with O(1) version comparisons and
+    /// dirty-group persistence; `None` falls back to [`crate::persist::restore_stamp`].
+    fn restore_versions(&self) -> Option<RestoreVersions> {
+        None
+    }
 
     /// Timeline places persistence state (stored in `opencode_kernel::StateSlots` in desktop).
     fn kept_places(&self) -> &places::Kept;
@@ -253,6 +259,11 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn timeline_place(&self, _id: &str) -> Option<(String, f32)> { None }
     /// Persisted scroll places for `sessions` (`session_view::jump::Ends::places`).
     fn timeline_places(&self, _sessions: &[&str]) -> Vec<Place> { Vec::new() }
+    /// Read-only `(route_ver, tabs_ver, ends_ver, expanded_ver, shown_detached)` stamp so
+    /// [`crate::places::poll_places`] can skip allocations on unchanged frames. Inactive tabs
+    /// cannot scroll while unmounted; when `shown_detached` is true, only the currently routed
+    /// session's scroll offset (`Recall`) can move without bumping `ends_ver`.
+    fn places_stamp(&self) -> Option<(u64, u64, u64, u64, bool)> { None }
 
     /// Whether session `id`'s projected timeline currently contains `row`
     /// (`session_view::timeline::has_row`).
@@ -277,8 +288,19 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn restore_side_rest(&mut self, _value: &Value) {}
     /// Serializes side panel state for session keys matching `pred`.
     fn side_json_where(&self, _pred: &dyn Fn(&str) -> bool) -> Value { Value::Null }
+    /// Zero-allocation 128-bit content stamp over persisted side panel fields for session keys
+    /// matching `pred`. Returning `None` disables stamp-based skipping and always builds JSON.
+    fn side_stamp_where(&self, _pred: &dyn Fn(&str) -> bool) -> Option<(u64, u64)> { None }
     /// Hash/stamp of side panel state for change detection in `poll_restore`.
     fn side_stamp(&self) -> u64 { 0 }
+    /// Whether any side/split/bottom panel resize handle is actively being dragged.
+    /// Scheduled polls defer `side` / `side.rest` persistence while `true`; forced flushes
+    /// (`poll_restore_now`, hide, close, quit) still persist unconditionally.
+    fn side_resizing(&self) -> bool { false }
+    /// Returns `(side_version, resize_only_bumps, all_targets_hot)` and resets the accumulated
+    /// resize-target tracker so `side.rest` can skip re-hashing non-hot sessions when every
+    /// `SideState` write since the last verified baseline was a resize-only write on a hot session.
+    fn take_side_resize_only(&self, _is_hot: &dyn Fn(&str) -> bool) -> Option<(u64, u64, bool)> { None }
 
     /// Loads persisted terminal workspaces for `server` during `restore_ui`.
     fn load_persisted_terminals(&mut self, _server: &str) {}

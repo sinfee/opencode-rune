@@ -14,9 +14,10 @@ fn commit_pages_on_demand() {
         fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
     }
     // Verified against vendor/libmimalloc-sys/c_src/mimalloc/v3/include/mimalloc.h (3.3):
-    //   15 = mi_option_purge_delay (default 1000 ms -> 250 ms for faster OS decommit)
-    //   35 = mi_option_page_reclaim_on_free (1 = allow cross-thread reclaim of abandoned pages)
-    //   40 = mi_option_page_commit_on_demand (1 = commit pages in 16 KiB steps on demand)
+    //   15 = mi_option_purge_delay (line 455; default 1000 ms -> 250 ms for faster OS decommit)
+    //   35 = mi_option_page_reclaim_on_free (line 475; 1 = cross-thread reclaim of abandoned pages)
+    //   40 = mi_option_page_commit_on_demand (line 480; 1 = commit pages in 16 KiB steps on demand)
+    // `mi_option_arena_purge_mult` (line 464) already defaults to 1 in v3/src/options.c:149.
     // Guarded on mimalloc 3.3 so a later version with renumbered options is never misconfigured.
     // SAFETY: plain calls into the linked mimalloc before worker threads spin up.
     unsafe {
@@ -26,10 +27,15 @@ fn commit_pages_on_demand() {
             mi_option_set(40, 1);
         }
     }
+    // Drain long-lived plugin worker thread heaps before they park idle so temporary JSON/HTTP
+    // buffers return to mimalloc arenas and the OS without adding unsafe FFI to the runtime crate.
+    opencode_plugin_runtime::tasks::configure_on_idle(collect_thread_heap);
 }
 
-/// Collects the calling thread's mimalloc heap and purges freed arena slices back to the OS.
-/// Long-lived worker threads call this before parking so cross-thread frees don't stay pinned.
+/// Collects the calling thread's mimalloc heap (`mi_collect(true)`, including full-page
+/// cross-thread frees and retired pages) and purges free arena slices back to the OS without
+/// taking the Windows process-heap lock (`HeapCompact`). Called by long-lived worker threads
+/// before parking and by active 30-second sweeps on heap drops or periodic overhead intervals.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 pub(crate) fn collect_thread_heap() {
@@ -38,6 +44,19 @@ pub(crate) fn collect_thread_heap() {
     }
     // SAFETY: a plain call into the linked mimalloc for the calling thread's theap.
     unsafe { mi_collect(true) }
+}
+
+/// Non-forced mimalloc thread-heap collection (`mi_collect(false)`) for active periodic sweeps:
+/// reclaims abandoned segments without synchronously purging OS pages or locking the Windows
+/// process heap on the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
+pub(crate) fn purge_free_pages_soft() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: a plain call into the linked mimalloc for the calling thread's theap.
+    unsafe { mi_collect(false) }
 }
 
 /// `App::rest`: mimalloc collects this thread's heap and purges every free page now; on Windows
@@ -296,14 +315,8 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
     )
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-thread_local! {
-    /// The launch's frame diagnostics, for `quit_last` to drain.
-    static QUIT_DIAGNOSTICS: std::cell::RefCell<Option<diagnostics::Diagnostics>> = const { std::cell::RefCell::new(None) };
-}
-
 /// The windows' last step on the way out (`rune::fast_exit`), on the UI thread once every window's
-/// quit hook ran: the database's last write, the diagnostics' queue, an install-on-quit's helper
+/// quit hook ran: the database's last write, an install-on-quit's helper
 /// (it must exist before this process ends), the launch trace, then a training build's profile.
 /// Rune's fast exit raises every thread to normal priority before the process ends itself, so an
 /// idle one can't hold it.
@@ -338,8 +351,6 @@ fn quit_last() {
     if !updater::installs_on_quit() {
         rune::release_instance();
     }
-    QUIT_DIAGNOSTICS.with(|d| if let Some(d) = d.borrow_mut().take() { d.shutdown() });
-    rune::marks::mark("diagnostics.stopped");
     // The engine's download had the storage's flush to stop in. What it writes is closed before
     // the process ends: left open, the process's own teardown closes it, with Defender's scan of a
     // half-written DLL inside that close (seconds before an update's helper sees the app gone).
@@ -472,16 +483,14 @@ pub fn run_native() {
     // instead of falling back asynchronously. No-op on macOS and Windows.
     telemetry::startup("launch.fonts", rune::text::prewarm_system_fonts);
     telemetry::startup("launch.icon", launch::apply_app_icon);
-    let diagnostics = diagnostics::Diagnostics::default();
     if !headless() {
         launch::defer();
         rune::marks::mark("windows.launch");
         // Quitting ends the process right after `quit_last`: no window, GPU device or allocation
         // is torn down (on Windows that was the graphics drivers' detach, hundreds of ms).
-        QUIT_DIAGNOSTICS.with(|d| *d.borrow_mut() = Some(diagnostics.clone()));
         rune::fast_exit(quit_last);
         // Every window saved at the last quit, each with its own tabs (`windows`).
-        windows::launch(diagnostics);
+        windows::launch();
         quit_last();
         return;
     }
@@ -490,10 +499,17 @@ pub fn run_native() {
     if harness_writes() && realtime() {
         launch::defer();
     }
-    let app = rune_app(AppSpec { families: appearance::launch_families(), ..spec(App::new) });
+    let perf_handle = crate::shell::perf::WindowHandle::new();
+    let perf_init = perf_handle.clone();
+    let perf_obs = perf_handle.clone();
+    let app = rune_app(AppSpec { families: appearance::launch_families(), ..spec(App::new) })
+        .init(move || {
+            let mut s = App::new();
+            crate::shell::perf::install(&mut s, perf_init);
+            s
+        });
     let handle = app.handle();
     let mut motion_log = motion_log::Log::default();
-    let (encoded, drawn) = (diagnostics.clone(), diagnostics.clone());
     let display_hz = std::rc::Rc::new(std::cell::Cell::new(None::<f64>));
     let display_hz_enc = display_hz.clone();
     let app = app
@@ -507,9 +523,9 @@ pub fn run_native() {
                 launch::ready(s, tx)
             });
         })
+        .on_frame_observation_when(perf_handle.gate(), move |ev| perf_obs.observe(ev))
         .on_frame_encoded(move |f| {
             if let Some(hz) = f.refresh_hz() { display_hz_enc.set(Some(hz)); }
-            encoded.encoded(f);
             telemetry::encoded(f);
             files::trace::frame(f);
         })
@@ -518,7 +534,6 @@ pub fn run_native() {
                 rt.state.set_display_hz(hz);
                 rt.state.workspace_panes.browser.host.set_display_hz(hz);
             }
-            drawn.drawn(rt);
             if let Some(frame) = telemetry::last_frame() { telemetry::drawn(rt.state.painted_session(), frame); }
             motion_log.frame(rt);
         })
@@ -535,7 +550,6 @@ pub fn run_native() {
     app.run();
     plugin_host::finish_app_quit();
     storage::close();
-    diagnostics.shutdown();
     // A headless run's marks too (`--launch-trace`): the harness's realtime probes, such as the
     // browser engine's timing.
     launch::trace::finish(1);
@@ -573,6 +587,21 @@ pub mod web_api {
 
     pub fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
         crate::rune_app(spec)
+    }
+
+    pub fn attach_perf(
+        app: rune::App<App>,
+        init: impl FnOnce() -> App + 'static,
+    ) -> rune::App<App> {
+        let perf = crate::shell::perf::WindowHandle::new();
+        let perf_init = perf.clone();
+        let perf_obs = perf.clone();
+        app.init(move || {
+            let mut s = init();
+            crate::shell::perf::install(&mut s, perf_init);
+            s
+        })
+        .on_frame_observation_when(perf.gate(), move |ev| perf_obs.observe(ev))
     }
 
     pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {

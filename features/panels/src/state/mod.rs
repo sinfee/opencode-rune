@@ -150,8 +150,8 @@ pub enum SideMenu {
     Closed,
     /// Right-click context menu on a side tab.
     Tab { key: String, x: f32, y: f32 },
-    /// `+` launcher dropdown menu anchor.
-    Add { pane: SessionPane, x: f32, y: f32 },
+    /// `+` launcher dropdown menu anchored below the pane's `+` trigger.
+    Add { pane: SessionPane, active: Option<usize> },
 }
 
 impl SideMenu {
@@ -517,6 +517,7 @@ pub struct SideState {
     pub split_resize: Resize,
     /// The bottom dock's top edge's gesture, over its height.
     pub bottom_resize: Resize,
+    pub(crate) resize_only: crate::resize::ResizeOnlyTrack,
     /// The open, empty side region that already opened its New tab.
     pub empty_span: EmptySpan,
     /// The window's width at the last layout, for sizes estimated outside the view.
@@ -553,6 +554,7 @@ pub struct SideState {
     pub adding: Vec<NewTabEntry>,
     pub chosen_new_tab: HashMap<SessionPane, String>,
     pub new_tab_focus: NewTabFocus,
+    pub compact: crate::width::CompactState,
     pub(crate) next_new_serial: u64,
     /// The last [`resolve_side_region`]: the plugins' surface versions and the `Tracked`
     /// state it read, and what it resolved.
@@ -567,9 +569,8 @@ pub struct SideState {
 impl Default for SideState {
     fn default() -> Self {
         Self {
-            chat_resize: Default::default(),
-            split_resize: Default::default(),
-            bottom_resize: Default::default(),
+            chat_resize: Default::default(), split_resize: Default::default(),
+            bottom_resize: Default::default(), resize_only: Default::default(),
             empty_span: EmptySpan::Outside,
             laid_w: Cell::new(1280.0),
             edge_flight: EdgeFlight::Idle,
@@ -592,12 +593,11 @@ impl Default for SideState {
             adding: Vec::new(),
             chosen_new_tab: HashMap::new(),
             new_tab_focus: NewTabFocus::Idle,
+            compact: Default::default(),
             next_new_serial: 1,
         }
     }
 }
-
-
 #[derive(Clone)]
 pub struct ResolvedEntry {
     pub key: String,

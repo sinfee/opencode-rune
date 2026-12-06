@@ -11,16 +11,32 @@ use crate::{App, Route, attachments, fork, permission, reconnect, status_toast, 
 /// Takes what came in since the last poll. A delivered prompt has no entrance: no snapshot of
 /// the old transcript or queues is needed to render the new state.
 pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    const MAX_REPLIES: usize = 32;
+    const REPLY_SLICE: std::time::Duration = std::time::Duration::from_millis(4);
     let mut changed = false;
-    let replies: Vec<Incoming> = s.inbox.as_ref().map(|inbox| inbox.try_iter().collect()).unwrap_or_default();
-    if !replies.is_empty() {
-        // A reply only this window heard changes the data its server's windows share.
-        windows::peer::touch(s);
-    }
-    for m in replies {
+    let bounded = !crate::headless() || crate::harness_writes();
+    let started = rune::time::Instant::now();
+    let mut replied = 0usize;
+    let mut touched = false;
+    let mut has_more = false;
+    loop {
+        if bounded && (replied >= MAX_REPLIES || (replied >= 1 && started.elapsed() >= REPLY_SLICE)) {
+            has_more = true;
+            break;
+        }
+        let Some(m) = s.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else { break };
+        if !touched {
+            // A reply only this window heard changes the data its server's windows share.
+            windows::peer::touch(s);
+            touched = true;
+        }
         changed |= reply(s, m, tx);
+        replied += 1;
     }
-    let heard = windows::peer::heard(s);
+    let (heard, more_heard) = windows::peer::heard(s);
+    if has_more || more_heard {
+        tx.wake_after(std::time::Duration::ZERO);
+    }
     for h in heard {
         let is_status = matches!(
             &*h,
@@ -62,6 +78,9 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                     crate::session_menu::preferences::forget(s, &server, id);
                     crate::pickers::saved::forget(s, id);
                     let ids: Vec<String> = std::iter::once(id.to_owned()).chain(e.done.deleted.iter().cloned()).collect();
+                    for del in &ids {
+                        crate::panels::width::forget_session_compact(s, del);
+                    }
                     crate::tabs::snooze::forget(s, &server, &ids);
                     moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
                 } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
@@ -181,9 +200,8 @@ fn settled(s: &mut App, ticket: Ticket, result: Result<Option<SessionInfo>, open
 
 /// One reply to this window's own reads and writes.
 fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
-    if !matches!(m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_) | Incoming::SendFailed { .. }) {
-        reconnect::heard(s);
-    }
+    let link_changed = !matches!(m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_) | Incoming::SendFailed { .. })
+        && reconnect::heard(s);
     match m {
         Incoming::Sessions(list) => {
             let promoted: Vec<SessionInfo> = if s.queue.starts.is_empty() {
@@ -211,9 +229,9 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             let parent = info.parent.clone();
             let root = s.root_of(&info.id).to_owned();
             let tab_before = s.tab_status(&root);
-            let (changed, visible_meta) = match s.sessions.iter().position(|x| x.id == info.id) {
+            let (changed, visible_meta) = match s.session_index(&info.id) {
                 Some(idx) => {
-                    let old = &s.sessions[idx];
+                    let old = &rune::Tracked::untracked(&s.sessions)[idx];
                     info.viewed = info.viewed.max(old.viewed);
                     let meta = old.title != info.title
                         || old.directory != info.directory
@@ -224,21 +242,14 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                         || old.cost.to_bits() != info.cost.to_bits()
                         || old.model != info.model
                         || old.agent != info.agent;
-                    let any = meta
-                        || old.updated != info.updated
-                        || old.idle != info.idle
-                        || old.viewed != info.viewed
-                        || old.busy != info.busy
-                        || old.created != info.created
-                        || old.archived != info.archived
-                        || old.metadata != info.metadata;
+                    let any = meta || !crate::session_cost::session_info_eq(old, &info);
                     if any {
-                        s.sessions[idx] = info.clone();
+                        s.sessions[idx] = info;
                     }
                     (any, meta)
                 }
                 None => {
-                    s.sessions.push(info.clone());
+                    s.sessions.push(info);
                     (true, true)
                 }
             };
@@ -259,7 +270,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 || matches!(&*s.route, crate::Route::Session { id, .. } if s.root_of(id) == root);
             return promoted || recent_changed || visible_meta || tab_before != tab_after || (changed && shown_here);
         }
-        Incoming::Children { sessions, .. } => s.children_listed(sessions),
+        Incoming::Children { sessions, .. } => return s.children_listed(sessions) || link_changed,
         Incoming::Messages { session, messages } => {
             s.pages.sync.server_read(&session);
             if s.queue.starts.has(&session) {
@@ -276,9 +287,11 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             let t = s.transcripts.entry(session.clone()).or_insert_with(|| Transcript { session: session.clone(), messages: vec![] });
             attachments::reconcile(&mut s.composer_ext.attach.echoes, t, &messages);
             let delivered: Vec<String> = messages.iter().map(|m| m.id().to_owned()).collect();
-            match s.kernel.slots.get_mut(&crate::events::STREAM_GAPS).0.get_mut(&session) {
-                Some(gapped) => t.merge_caught(messages, gapped),
-                None => t.merge(messages),
+            let has_gap = s.kernel.slots.untracked(&crate::events::STREAM_GAPS).0.contains_key(&session);
+            if has_gap && let Some(gapped) = s.kernel.slots.get_mut(&crate::events::STREAM_GAPS).0.get_mut(&session) {
+                t.merge_caught(messages, gapped);
+            } else {
+                t.merge(messages);
             }
             reconnect::page_in(s, &session);
             s.settle_inbox(&session, &delivered);

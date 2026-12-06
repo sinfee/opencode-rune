@@ -598,7 +598,7 @@ impl App {
         let files = server.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let home = (!self.home.is_empty()).then(|| (*self.home).clone());
-        self.composer_ext.attach.markdown.set_fetch(
+        self.composer_ext.attach.store.markdown.set_fetch(
             std::sync::Arc::new(move |directory: &str, path: &str| {
                 // A machine's file is on no disk here, local server or not.
                 if opencode_kit::machine_path::is_machine_path(path) {
@@ -705,7 +705,7 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
         crate::windows::peer::set_waker(s, inbox_wake);
         // Home's provider tip waits for the default location's integrations (`home::tip`), which
         // are otherwise read only when Connect or Settings opens: with only the free models, read them now.
-        if !s.composer_ext.pickers.models.iter().any(|m| m.provider != "opencode") {
+        if !s.composer_ext.pickers.catalog.models.iter().any(|m| m.provider != "opencode") {
             s.sync_catalogs(None);
         }
         super::onboarding::first_launch(s, tx);

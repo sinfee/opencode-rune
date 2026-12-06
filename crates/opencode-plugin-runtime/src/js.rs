@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use rune_psychoscript::bridge::{DirectArgs, FnHandle, HostCtx, Key, Session, Val, ValHandle};
 pub use rune_psychoscript::{Completer, Data, Host, JsError, JsFn, JsObj, JsResult, JsVal, Record};
@@ -64,6 +66,83 @@ pub fn method(
     ctx.obj_set_str(obj, name, func);
 }
 
+const ASYNC_TRACK_JS: &str = r#"
+return (function(inner, begin, end) {
+  return function() {
+    begin();
+    let settled = false;
+    function finish() {
+      if (!settled) { settled = true; end(); }
+    }
+    try {
+      const p = inner.apply(this, arguments);
+      if (p && typeof p.then === "function") {
+        p.then(finish, finish);
+      } else {
+        finish();
+      }
+      return p;
+    } catch (e) {
+      finish();
+      throw e;
+    }
+  };
+});
+"#;
+
+#[derive(Clone)]
+struct AsyncTracker {
+    wrap: JsFn,
+    begin: JsFn,
+    end: JsFn,
+}
+
+/// Installs a per-VM counter tracking in-flight host async Promises created via
+/// [`tracked_async_fn`] / [`async_method`] until they settle.
+pub fn install_async_tracker(ctx: &mut HostCtx<'_>, count: Arc<AtomicU32>) -> JsResult<()> {
+    let wrap_val = crate::chunk::eval(ctx, "=opencode.async_track", ASYNC_TRACK_JS)?;
+    let wrap = JsFn::pin(ctx, wrap_val)
+        .ok_or_else(|| JsError::runtime("failed to pin async tracker wrapper"))?;
+    let inc = count.clone();
+    let begin_val = ctx.new_local_fn("async_track.begin", move |_, _| {
+        inc.fetch_add(1, Ordering::Relaxed);
+        Ok(Val::UNDEFINED)
+    });
+    let begin = JsFn::pin(ctx, begin_val)
+        .ok_or_else(|| JsError::runtime("failed to pin async tracker begin"))?;
+    let end_val = ctx.new_local_fn("async_track.end", move |_, _| {
+        let mut cur = count.load(Ordering::Relaxed);
+        while cur > 0 {
+            match count.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        Ok(Val::UNDEFINED)
+    });
+    let end = JsFn::pin(ctx, end_val)
+        .ok_or_else(|| JsError::runtime("failed to pin async tracker end"))?;
+    ctx.set_user_data(AsyncTracker { wrap, begin, end });
+    Ok(())
+}
+
+/// Creates a host async function wrapped with the VM's in-flight Promise tracker when installed.
+pub fn tracked_async_fn(
+    ctx: &mut HostCtx<'_>,
+    name: &str,
+    f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>, Completer) -> JsResult<()> + 'static,
+) -> JsResult<Val> {
+    let raw = ctx.async_fn(name, move |ctx, args, done| f(ctx, args, done).map_err(|e| e.to_val(ctx)));
+    if !ctx.is_fn(raw) {
+        return Err(JsError::runtime("failed to wrap async host function"));
+    }
+    let Some(tracker) = ctx.get_user_data::<AsyncTracker>() else {
+        return Ok(raw);
+    };
+    let args = [raw, tracker.begin.val(ctx), tracker.end.val(ctx)];
+    call_fn_val(ctx, tracker.wrap.val(ctx), Val::UNDEFINED, &args)
+}
+
 /// Attaches an async Promise-returning host method `name` directly onto JS object `obj`.
 pub fn async_method(
     ctx: &mut HostCtx<'_>,
@@ -71,10 +150,7 @@ pub fn async_method(
     name: &str,
     f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>, Completer) -> JsResult<()> + 'static,
 ) -> JsResult<()> {
-    let func = ctx.async_fn(name, move |ctx, args, done| f(ctx, args, done).map_err(|e| e.to_val(ctx)));
-    if !ctx.is_fn(func) {
-        return Err(JsError::runtime("failed to wrap async host function"));
-    }
+    let func = tracked_async_fn(ctx, name, f)?;
     ctx.obj_set_str(obj, name, func);
     Ok(())
 }
@@ -429,40 +505,64 @@ pub struct Resource {
 }
 
 /// Converts a [`Resource`]'s current state into a JS `ServerResource` object, caching the decoded
-/// text and JSON/items in the VM once per generation.
-pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource) -> JsResult<Val> {
+/// text and JSON/items in the VM once per payload generation. When `adopted` is `true` and the
+/// materialized `items` array pins cleanly in the VM, drops the duplicate Rust `Body::items`
+/// payload immediately; un-adopted VMs (such as tentative hot-reload setup) never clobber the
+/// adopted VM's pin or consume `Body::items`.
+pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource, adopted: bool) -> JsResult<Val> {
     let (status, error) = match &r.ticket {
         Ticket::Empty | Ticket::Loading { .. } => ("loading", None),
         Ticket::Ready { .. } => ("ready", None),
         Ticket::Failed { error, .. } => ("error", Some(error.as_str())),
     };
-    let generation = r.ticket.body().map_or(0, |b| b.generation);
-    let out = record(ctx, 5, |o| {
-        o.str("status", status);
-        o.opt_str("error", error);
-        o.int("generation", generation);
-    });
-    let Some(body) = r.ticket.body() else {
+    let Some((generation, payload_generation, has_items, items_dropped)) =
+        r.ticket.body().map(|b| (b.generation, b.payload_generation, b.has_items, b.has_items && b.items.is_none()))
+    else {
+        let out = record(ctx, 5, |o| {
+            o.str("status", status);
+            o.opt_str("error", error);
+            o.int("generation", 0);
+        });
         let k = ctx.key("text");
         let empty = ctx.new_str("");
         ctx.obj_set(out, k, empty);
         return Ok(out);
     };
     let vm_id = ctx.vm_id();
-    let (text_val, decoded_val) = match &r.value {
-        Some((g, text, decoded))
-            if *g == body.generation
+    let hit = matches!(
+        &r.value,
+        Some((pg, text, decoded))
+            if *pg == payload_generation
                 && decoded.vm_id() == vm_id
-                && text.as_ref().is_none_or(|t| t.vm_id() == vm_id) =>
-        {
+                && text.as_ref().is_none_or(|t| t.vm_id() == vm_id)
+    );
+    // Another VM already pinned and dropped `body.items` (e.g. tentative hot-reload VM calling
+    // `Server.Resource` during setup): report loading without allocating `out` or clobbering `r.value`.
+    if !hit && items_dropped {
+        return Ok(record(ctx, 3, |o| {
+            o.str("status", "loading");
+            o.int("generation", 0);
+            o.str("text", "");
+        }));
+    }
+    let out = record(ctx, 5, |o| {
+        o.str("status", status);
+        o.opt_str("error", error);
+        o.int("generation", generation);
+    });
+    let (text_val, decoded_val) = match &r.value {
+        Some((_, text, decoded)) if hit => {
             (text.as_ref().map_or(Val::UNDEFINED, |t| t.val(ctx)), decoded.val(ctx))
         }
         _ => {
-            let (tv, text_pin) = if body.items.is_some() {
+            let Some(body) = r.ticket.body() else {
+                return Ok(out);
+            };
+            let (tv, text_pin) = if body.has_items {
                 (Val::UNDEFINED, None)
             } else {
                 let s = ctx.new_str(&body.text);
-                (s, JsVal::pin(ctx, s))
+                (s, adopted.then(|| JsVal::pin(ctx, s)).flatten())
             };
             let dv = match &body.items {
                 Some(items) => {
@@ -475,8 +575,11 @@ pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource) -> JsResult<Val> 
                     Err(_) => Val::NULL,
                 },
             };
-            if let Some(pin) = JsVal::pin(ctx, dv) {
-                r.value = Some((body.generation, text_pin, pin));
+            if adopted && let Some(pin) = JsVal::pin(ctx, dv) {
+                r.value = Some((payload_generation, text_pin, pin));
+                if has_items && let Some(body_mut) = r.ticket.body_mut() {
+                    body_mut.items = None;
+                }
             }
             (tv, dv)
         }
@@ -485,7 +588,7 @@ pub fn resource_value(ctx: &mut HostCtx<'_>, r: &mut Resource) -> JsResult<Val> 
         let k = ctx.key("text");
         ctx.obj_set(out, k, text_val);
     }
-    if body.items.is_some() && ctx.array_len(decoded_val) == Some(2) {
+    if has_items && ctx.array_len(decoded_val) == Some(2) {
         let items = ctx.array_get(decoded_val, 0).unwrap_or(Val::NULL);
         let json = ctx.array_get(decoded_val, 1).unwrap_or(Val::NULL);
         let (k_items, k_json) = (ctx.key("items"), ctx.key("json"));

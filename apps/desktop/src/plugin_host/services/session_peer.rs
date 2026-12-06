@@ -451,14 +451,17 @@ pub(super) fn build_theme(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsR
         let color = arg_str(ctx, args, 0)?;
         let dark = with_app("Theme.Resolve", |app| Ok(app.plugins.dark.get()))?;
         let c = if color.starts_with('#') {
-            rune::color::hex(&color)
+            match opencode_plugin_spec::ColorSpec::parse(&color) {
+                Some(opencode_plugin_spec::ColorSpec::Rgba(rgba)) => {
+                    Some(opencode_plugin_runtime::theme::srgb_rgba8(rgba))
+                }
+                _ => None,
+            }
         } else {
             crate::plugin_host::vm::palette(&color, dark)
         };
         let c = c.unwrap_or(rune::Color::TRANSPARENT);
-        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let hex = format!("#{:02x}{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b), byte(c.a));
-        Ok(ctx.new_str(&hex))
+        Ok(ctx.new_str(&c.hex()))
     });
     method(ctx, obj, "Font", |ctx, args| {
         let family = arg_str(ctx, args, 0)?;
@@ -467,9 +470,27 @@ pub(super) fn build_theme(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsR
     lazy_signals(ctx, vmx, obj, "Theme", &["Changed"])
 }
 
+type ModelsVersionCache = (opencode_kit::servers::ServerKey, (u32, u64), (u32, u64), u64);
+
+thread_local! {
+    static MODELS_VERSION: std::cell::RefCell<Option<ModelsVersionCache>> = const { std::cell::RefCell::new(None) };
+}
+
 /// What the full model and provider catalog reads now, as a number (`Models.Changed`, `Dep::Models`).
 pub fn models_version(app: &App) -> u64 {
-    let p = &app.composer_ext.pickers;
+    let catalog = &app.composer_ext.pickers.catalog;
+    // Register `Tracked` subscriptions on both catalog cells even on cache hit (`Dep::Models`).
+    let p = &**catalog;
+    let cat_stamp = (rune::Tracked::id(catalog), rune::Tracked::version(catalog));
+    let prov_stamp = app.catalogs_stamp();
+    let server = crate::servers::runtime::active(app);
+    if let Some(ver) = MODELS_VERSION.with_borrow(|c| {
+        c.as_ref()
+            .filter(|(s, cs, ps, _)| s == server && *cs == cat_stamp && *ps == prov_stamp)
+            .map(|(_, _, _, v)| *v)
+    }) {
+        return ver;
+    }
     let mut h = std::hash::DefaultHasher::new();
     (p.models.len(), p.limits.len(), p.paid.len(), p.providers.len()).hash(&mut h);
     for m in &p.models {
@@ -481,12 +502,14 @@ pub fn models_version(app: &App) -> u64 {
             (&info.id, &info.integration).hash(&mut h);
         }
     }
-    h.finish()
+    let ver = h.finish();
+    MODELS_VERSION.with_borrow_mut(|c| *c = Some((server.clone(), cat_stamp, prov_stamp, ver)));
+    ver
 }
 
 /// What a model's record reads now, as a number.
 pub fn model_version(app: &App, provider: &str, model: &str) -> u64 {
-    let p = &app.composer_ext.pickers;
+    let p = &app.composer_ext.pickers.catalog;
     let key = format!("{provider}:{model}");
     let mut h = std::hash::DefaultHasher::new();
     (
@@ -508,7 +531,7 @@ pub(super) fn build_models(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> Js
             let mut h = std::hash::DefaultHasher::new();
             (
                 model_version(app, &provider, &model),
-                app.composer_ext.pickers.models.iter().any(|m| m.provider == provider),
+                app.composer_ext.pickers.catalog.models.iter().any(|m| m.provider == provider),
             )
                 .hash(&mut h);
             // Each server has its own catalog.
@@ -517,7 +540,7 @@ pub(super) fn build_models(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> Js
                 &format!("model:{}:{key}", server_id(crate::servers::runtime::active(app))),
                 h.finish(),
                 |ctx| {
-                    let p = &app.composer_ext.pickers;
+                    let p = &app.composer_ext.pickers.catalog;
                     let listed = p.models.iter().find(|m| m.provider == provider && m.id == model);
                     let provider_name = p
                         .providers
@@ -551,7 +574,7 @@ pub(super) fn build_models(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> Js
                 &format!("models:{}", server_id(crate::servers::runtime::active(app))),
                 ver,
                 |ctx| {
-                    let p = &app.composer_ext.pickers;
+                    let p = &app.composer_ext.pickers.catalog;
                     let infos = app.provider_infos(None).unwrap_or_default();
                     let entries: Vec<Val> = p
                         .models

@@ -8,6 +8,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MARK_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MARKS_ID: AtomicU64 = AtomicU64::new(1);
 
 use rune::{El, Live};
 
@@ -26,6 +30,7 @@ const ROWS_MAX: usize = 2 * ROWS_KEPT;
 type RowMarks = HashMap<String, RowMark>;
 
 struct RowMark {
+    id: u64,
     // Never replaced or zeroed: reading anchors always see the last presented rect.
     drawn: Live<[f32; 4]>,
     target: Live<[f32; 4]>,
@@ -35,6 +40,7 @@ struct RowMark {
 
 /// One timeline's last drawn frame.
 pub struct Marks {
+    id: u64,
     view: Live<[f32; 4]>,
     stack: Live<[f32; 4]>,
     header_h: Cell<f32>,
@@ -43,20 +49,32 @@ pub struct Marks {
     /// virtual list still mounts above and below the viewport keep theirs.
     rows: RefCell<RowMarks>,
     touched: Cell<u64>,
+    /// Monotonic counter bumped whenever any shaped row mark is rotated/cleared, changes target
+    /// width/height, or is evicted from the LRU. Paired with `id` so `forget`/`retain` followed
+    /// by recreation produces a distinct stamp.
+    resting_gen: Rc<Cell<u64>>,
     visible: RefCell<Vec<String>>,
 }
 
 impl Recall {
     pub fn marks(&self, session: &str) -> Rc<Marks> {
-        self.marks.borrow_mut().entry(session.to_owned()).or_insert_with(|| Rc::new(Marks {
+        let mut marks = self.marks.borrow_mut();
+        if let Some(existing) = marks.get(session) {
+            return existing.clone();
+        }
+        let created = Rc::new(Marks {
+            id: NEXT_MARKS_ID.fetch_add(1, Ordering::Relaxed),
             view: Live::new([0.0; 4]),
             stack: Live::new([0.0; 4]),
             header_h: Cell::new(0.0),
             at_top: Cell::new(false),
             rows: RefCell::default(),
             touched: Cell::new(0),
+            resting_gen: Rc::new(Cell::new(0)),
             visible: RefCell::default(),
-        })).clone()
+        });
+        marks.insert(session.to_owned(), created.clone());
+        created
     }
 
     /// Row `key` and where its top stood below the viewport's top (negative when above it):
@@ -157,24 +175,67 @@ impl Marks {
         (stamp == shape()?).then_some(h)
     }
 
-    /// Last-drawn geometry and reusable layout measurements have different lifetimes.
-    /// Rotating a shape invalidates only the seed, never the reading anchor.
-    pub fn row_shaped(&self, key: &str, el: El, shape: Option<u64>) -> El {
+    /// Ensures a `RowMark` exists for `key`, bumps its LRU touch, rotates `shape` (clearing
+    /// `target` when changed), and returns the mark's unique identity so memoized rows rebind if
+    /// evicted and recreated.
+    pub fn prepare_row(&self, key: &str, shape: Option<u64>) -> u64 {
         let at = self.touch();
         let mut rows = self.rows.borrow_mut();
         if !rows.contains_key(key) {
             rows.insert(key.to_owned(), RowMark {
-                drawn: Live::new([0.0; 4]), target: Live::new([0.0; 4]), touched: at, shape: None,
+                id: NEXT_MARK_ID.fetch_add(1, Ordering::Relaxed),
+                drawn: Live::new([0.0; 4]),
+                target: Live::new([0.0; 4]),
+                touched: at,
+                shape: None,
             });
         }
         let mark = rows.get_mut(key).unwrap();
         mark.touched = at;
-        if mark.shape != shape { mark.target.set([0.0; 4]); }
-        mark.shape = shape;
+        if mark.shape != shape {
+            mark.target.set([0.0; 4]);
+            mark.shape = shape;
+            self.bump_resting();
+        }
+        mark.id
+    }
+
+    /// Unique identity and monotonic resting-height mark generation for this session's `Marks`.
+    #[inline]
+    pub fn resting_stamp(&self) -> (u64, u64) {
+        (self.id, self.resting_gen.get())
+    }
+
+    #[inline]
+    fn bump_resting(&self) {
+        self.resting_gen.set(self.resting_gen.get().wrapping_add(1));
+    }
+
+    /// Attaches `drawn_rect_into` (and `on_layout_any` when `shaped`) for a mark prepared via
+    /// [`Self::prepare_row`], allowing callers to run this inside a `rune::memo` closure.
+    pub fn attach_row(&self, key: &str, el: El, shaped: bool) -> El {
+        let rows = self.rows.borrow();
+        let Some(mark) = rows.get(key) else { return el };
         let el = el.drawn_rect_into(&mark.drawn);
-        if shape.is_none() { return el; }
+        if !shaped { return el; }
         let target = mark.target.clone();
-        el.on_layout_any(move |rect, tx| { target.set(rect); tx.live_only(); })
+        let resting = self.resting_gen.clone();
+        el.on_layout_any(move |rect, tx| {
+            let prev = target.get();
+            if target.set(rect)
+                && (prev[2].to_bits() != rect[2].to_bits() || prev[3].to_bits() != rect[3].to_bits())
+            {
+                resting.set(resting.get().wrapping_add(1));
+            }
+            tx.live_only();
+        })
+    }
+
+    /// Last-drawn geometry and reusable layout measurements have different lifetimes.
+    /// Rotating a shape invalidates only the seed, never the reading anchor.
+    pub fn row_shaped(&self, key: &str, el: El, shape: Option<u64>) -> El {
+        let _ = self.prepare_row(key, shape);
+        self.attach_row(key, el, shape.is_some())
     }
 
     fn touch(&self) -> u64 {
@@ -208,7 +269,17 @@ impl Marks {
             let cut = whens.len() - ROWS_KEPT;
             let (_, oldest_kept, _) = whens.select_nth_unstable(cut);
             let oldest_kept = *oldest_kept;
-            rows.retain(|_, mark| mark.touched >= oldest_kept);
+            let mut dropped_shaped = false;
+            rows.retain(|_, mark| {
+                let keep = mark.touched >= oldest_kept;
+                if !keep && mark.shape.is_some() {
+                    dropped_shaped = true;
+                }
+                keep
+            });
+            if dropped_shaped {
+                self.bump_resting();
+            }
         }
     }
 }

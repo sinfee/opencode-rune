@@ -12,7 +12,7 @@ use crate::SessionPane;
 use crate::drag::note_zones;
 use crate::host::PanelsHost;
 use crate::keys::closing_side_entry;
-use crate::resize::{ResizeEffect, ResizeEvent};
+use crate::resize::{ResizeEvent, step_resize_drag};
 use crate::state::{
     CloseTabGuardEvent, ResolvedRegion, SPLIT_MIN_H, resolve_side_region, session_side_mut, side_mounted, side_open,
     toggle_side_region,
@@ -89,10 +89,11 @@ static LAYOUT_RIGHT_FULL: Icon = Icon {
 /// Right-hand column of `Side` tabs, animated on `SIDE_SPRING`.
 ///
 /// A region: a keystroke elsewhere builds none of it, nor resolves its tabs (each panel's `list`).
-/// What isn't `Tracked` is its inputs: the palette, the chrome, the laid width, the reserve, the
-/// plugins' versions and whether the composer has the keyboard.
-/// `main` is the main area's origin, used for the outer region's containment and to align the
-/// column's top edge (`layer_top`) to `<main>`'s pixel grid.
+/// What isn't `Tracked` is its inputs: the palette, the chrome, the resolved side width, the
+/// reserve, the plugins' versions, whether the composer has the keyboard, and `main[1]`
+/// (`layer_top` vertical alignment). `main[0]` (`sidebar_w`) stays outside the region on
+/// `.paint_contained(main)` and `side_width` is resolved up front so dragging the left sidebar
+/// skips rebuilding `side-region` whenever the side panel's own width does not change.
 pub fn side_region<H: PanelsHost + 'static>(
     host: &H,
     p: &Pal,
@@ -108,38 +109,44 @@ pub fn side_region<H: PanelsHost + 'static>(
         host.side().laid_w.set(zoomed_w);
     }
     let laid_w = host.side().laid_w.get();
+    let on_session = host.active_session_id().is_some() && !host.settings_open();
+    let col_open = on_session && side_open(host);
+    let shown = col_open || cx.layout_size("side-region").is_some_and(|[sw, _]| sw > 0.5);
+    let w = side_width(host, laid_w);
     let scale = cx.env().scale;
     let chrome = host.panel_chrome();
     let inputs = (
         (p.theme, p.generation, p.dark),
         opencode_i18n::locale().id(),
         (chrome.top.to_bits(), chrome.foot.to_bits(), chrome.stamp),
-        laid_w.to_bits(),
+        (on_session, col_open, shown, w.to_bits()),
         bottom_reserve.to_bits(),
+        crate::width::active_compact_in_pane(host, SessionPane::Side),
         host.plugin_surfaces_version(),
         host.plugin_tooltip_version(),
         host.composer_focused(),
-        main.map(f32::to_bits),
+        main[1].to_bits(),
         scale.to_bits(),
     );
-    rune::region_with("side-region", inputs, || {
-        side_region_in(host, p, laid_w, bottom_reserve, main, scale, cx).paint_contained(main)
-    })
+    let region = rune::region_with("side-region", inputs, || {
+        side_region_in(host, p, (on_session, col_open, shown), w, bottom_reserve, main[1], cx)
+    });
+    // Keep `.paint_contained(main)` on a thin wrapper so the `region_with` placeholder stays
+    // unmodified for Rune's `same_root_el` flattened-node reuse (and sidebar drags never rebuild
+    // `side-region`).
+    el().key("side-region-wrap").h_full().paint_contained(main).child(region)
 }
 
 fn side_region_in<H: PanelsHost + 'static>(
     host: &H,
     p: &Pal,
-    laid_w: f32,
+    (on_session, col_open, shown): (bool, bool, bool),
+    w: f32,
     bottom_reserve: f32,
-    main: [f32; 2],
-    scale: f32,
+    main_top: f32,
     cx: &mut Cx<H>,
 ) -> El {
-    let on_session = host.active_session_id().is_some() && !host.settings_open();
-    let w = side_width(host, laid_w);
-
-    let col_open = on_session && side_open(host);
+    let scale = cx.env().scale;
     let slot_w = if col_open { w + 8.0 } else { 0.0 };
 
     let outer = el()
@@ -155,7 +162,6 @@ fn side_region_in<H: PanelsHost + 'static>(
     // The slot clips what slides out of it, but lets the card's raised ring and shadow
     // ("--v2-elevation-raised", outside its box) show past its start edge while it is open or
     // still sliding shut, as Desktop's aside does; a slot at rest shut shows none.
-    let shown = col_open || cx.layout_size("side-region").is_some_and(|[w, _]| w > 0.5);
     let bleed = if shown { SIDE_BLEED } else { 0.0 };
     let mut clip = el().key("side-region-clip").pin(Some(-bleed), Some(0.0), Some(0.0), Some(0.0)).clip_soft(0.0);
 
@@ -168,7 +174,7 @@ fn side_region_in<H: PanelsHost + 'static>(
     let col_bottom = (if col_open { 8.0 + bottom_reserve } else { 8.0 }) + chrome.foot;
     let top = chrome.top;
     let layer_top = if scale > 0.0 {
-        ((main[1] * scale + 0.5).floor() + ((top - main[1]) * scale + 0.5).floor()) / scale
+        ((main_top * scale + 0.5).floor() + ((top - main_top) * scale + 0.5).floor()) / scale
     } else {
         top
     };
@@ -326,8 +332,10 @@ pub(crate) fn strip_toggle<H: PanelsHost + 'static>(host: &H, p: &Pal) -> Option
 }
 
 /// Whether the open side region's first strip holds the toggle (it reserves the slot then).
-pub(crate) fn toggle_in_strip(host: &dyn PanelsHost) -> bool {
-    side_open(host) && !host.stage_active()
+/// Returns `false` when the open `Side` pane is a chromeless sole-tab compact strip so the
+/// floating toggle button stays visible in the chat header.
+pub fn toggle_in_strip(host: &dyn PanelsHost) -> bool {
+    side_open(host) && !host.stage_active() && !crate::width::side_bar_hidden(host)
 }
 
 fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal, pinned: bool) -> Option<El> {
@@ -338,8 +346,18 @@ fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal, pinned: bool) -> Option<El>
     }
     let open = side_open(host);
     let toggle = el().key("side-toggle");
-    // On the session header's centre line, 12pt in from the panel's edge.
-    let toggle = if pinned { toggle.pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0), None) } else { toggle };
+    // On the session header's centre line, 12pt in from the chat panel's end edge. When the side
+    // region is open without a tab bar (sole-tab compact strip), shift inward past its slot.
+    let side_offset = if crate::width::side_bar_hidden(host) {
+        side_width(host, host.side().laid_w.get()) + 8.0
+    } else {
+        0.0
+    };
+    let toggle = if pinned {
+        toggle.pin(None, Some(host.panel_chrome().top + 10.0), Some(20.0 + side_offset), None)
+    } else {
+        toggle
+    };
     Some(
         toggle
             .role("button")
@@ -405,27 +423,67 @@ fn focus_side_body(host: &mut dyn PanelsHost) {
 
 fn on_split_resize_drag(host: &mut dyn PanelsHost, col_h: f32, split_h: f32, d: &Drag, tx: &mut Tx) {
     tx.instant();
-    let Some(sid) = host.panel_session_id().map(str::to_owned) else { return };
-    let stored = host.side().sessions.get(&sid).and_then(|st| st.split_ratio);
+    let stored = match host.panel_session_id() {
+        Some(sid) => host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.split_ratio),
+        None if matches!(d.phase, Phase::Up) => None,
+        None => return,
+    };
     let event = match d.phase {
         Phase::Down => ResizeEvent::Down { size: split_h, stored, clicks: d.clicks },
         Phase::Move => ResizeEvent::Move { by: -d.dy },
         Phase::Up => ResizeEvent::Up { cancelled: d.cancelled() },
     };
-    match host.side_mut().split_resize.step(event) {
-        ResizeEffect::Size(h) if col_h > 1.0 => {
-            let h = h.clamp(SPLIT_MIN_H, SPLIT_MIN_H.max(col_h - SPLIT_MIN_H));
-            session_side_mut(host, &sid).split_ratio = Some(1.0 - h / col_h);
-        }
-        ResizeEffect::Restore(stored) => session_side_mut(host, &sid).split_ratio = stored,
-        ResizeEffect::Size(_) | ResizeEffect::None => {}
-    }
+    step_resize_drag(
+        host,
+        event,
+        |s| s.split_resize,
+        |s, r| s.split_resize = r,
+        stored,
+        |h| (col_h > 1.0).then(|| 1.0 - h.clamp(SPLIT_MIN_H, SPLIT_MIN_H.max(col_h - SPLIT_MIN_H)) / col_h),
+        |st, v| st.split_ratio = v,
+    );
 }
 
 fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag, tx: &mut Tx) {
+    use crate::width::{CompactDrag, CompactDragEffect, CompactDragEvent, active_compact_in_pane, set_panel_compact};
     tx.instant();
-    let Some(sid) = host.panel_session_id().map(str::to_owned) else { return };
-    let stored = host.side().sessions.get(&sid).and_then(|st| st.session_width);
+    let mut stored = match host.panel_session_id() {
+        Some(sid) => host.side().sessions.get(host.panel_root(sid)).and_then(|st| st.session_width),
+        None if matches!(d.phase, Phase::Up) => None,
+        None => return,
+    };
+    let hi_w = max.max(SESSION_MIN_W);
+    match d.phase {
+        Phase::Down => {
+            let active_compact = active_compact_in_pane(host, SessionPane::Side);
+            if (active_compact.is_some() && d.clicks <= 1) || !matches!(host.side().compact.chat_drag, CompactDrag::Idle) {
+                host.side_mut().compact.chat_drag.step(CompactDragEvent::Down { active_compact, clicks: d.clicks });
+            }
+        }
+        Phase::Move => {
+            if matches!(host.side().compact.chat_drag, CompactDrag::Armed { .. })
+                && let CompactDragEffect::Promote(ps, pk) = host.side_mut().compact.chat_drag.step(CompactDragEvent::Move)
+            {
+                set_panel_compact(host, &ps, &pk, false);
+                // Seed anchor and initial size at the promoted full-mode side minimum (`hi_w`) so
+                // dragging immediately widens the side pane with zero dead zone or 1-frame flash.
+                host.side_mut().chat_resize.step(ResizeEvent::Reanchor { size: hi_w });
+                if stored.map(f32::to_bits) != Some(hi_w.to_bits()) {
+                    if let Some(sid) = host.panel_session_id().map(str::to_owned) {
+                        session_side_mut(host, &sid).session_width = Some(hi_w);
+                    }
+                    stored = Some(hi_w);
+                }
+            }
+        }
+        Phase::Up => {
+            if !matches!(host.side().compact.chat_drag, CompactDrag::Idle)
+                && let CompactDragEffect::Restore(ps, pk) = host.side_mut().compact.chat_drag.step(CompactDragEvent::Up { cancelled: d.cancelled() })
+            {
+                set_panel_compact(host, &ps, &pk, true);
+            }
+        }
+    }
     let event = match d.phase {
         Phase::Down => ResizeEvent::Down { size: chat, stored, clicks: d.clicks },
         // The chat grows toward the side region: right, or left in a right-to-left window.
@@ -434,11 +492,13 @@ fn on_chat_resize_drag(host: &mut dyn PanelsHost, chat: f32, max: f32, d: &Drag,
         },
         Phase::Up => ResizeEvent::Up { cancelled: d.cancelled() },
     };
-    match host.side_mut().chat_resize.step(event) {
-        ResizeEffect::Size(w) => {
-            session_side_mut(host, &sid).session_width = Some(w.clamp(SESSION_MIN_W, max.max(SESSION_MIN_W)));
-        }
-        ResizeEffect::Restore(stored) => session_side_mut(host, &sid).session_width = stored,
-        ResizeEffect::None => {}
-    }
+    step_resize_drag(
+        host,
+        event,
+        |s| s.chat_resize,
+        |s, r| s.chat_resize = r,
+        stored,
+        |w| Some(w.clamp(SESSION_MIN_W, hi_w)),
+        |st, v| st.session_width = v,
+    );
 }

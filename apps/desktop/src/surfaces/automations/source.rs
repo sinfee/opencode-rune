@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use opencode_kit::client::{AutomationEndpoint, Server};
 use opencode_kit::model::{AutomationAction, AutomationInfo, AutomationStatus};
@@ -14,8 +15,27 @@ use crate::{App, Route};
 use super::format::{compare_automations, trigger_label};
 use super::{AUTOMATIONS, DeleteModal};
 
+const RUNNING_INTERVAL_SECS: f64 = 1.0;
 const OPEN_INTERVAL_SECS: f64 = 5.0;
 const BG_INTERVAL_SECS: f64 = 30.0;
+
+/// Input version stamp gating open and background Automations polling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollStamp {
+    open: bool,
+    runtime: u64,
+    sidecar: u64,
+    route: u64,
+    settings_screen: u64,
+    tabs: u64,
+    home_return: u64,
+    projects: (u32, u64),
+    sessions: (u32, u64),
+    checkout: u64,
+    default_dir: u64,
+    locale: usize,
+    slot: u64,
+}
 
 /// Explicit timer-arming state machine for automations polling so each due deadline is
 /// scheduled once instead of pushing a fresh relative `wake_after` on every poll (which creates a
@@ -109,6 +129,14 @@ pub fn entry_key(server: &ServerKey, id: &str) -> String {
     format!("{}\0{id}", server.as_str())
 }
 
+fn matches_entry_key(server: &ServerKey, id: &str, key: &str) -> bool {
+    let base = server.as_str();
+    key.len() == base.len().saturating_add(1).saturating_add(id.len())
+        && key.as_bytes().get(base.len()) == Some(&0)
+        && key.starts_with(base)
+        && key.ends_with(id)
+}
+
 /// The title of session `id` on `server`, when the app knows it: from the server the window works
 /// against, or from an open tab.
 pub fn session_title(s: &App, server: &ServerKey, id: &str) -> Option<String> {
@@ -167,14 +195,16 @@ pub fn entries(s: &App) -> Vec<Entry> {
     out
 }
 
-pub fn filtered_entries(s: &App, all: &[Entry]) -> Vec<Entry> {
-    let needle = s.kernel.slots.get(&AUTOMATIONS).query.text.trim().to_lowercase();
-    if needle.is_empty() {
-        return all.to_vec();
+pub fn filtered_entries<'a>(s: &App, all: &'a [Entry]) -> Vec<&'a Entry> {
+    let raw = s.kernel.slots.get(&AUTOMATIONS).query.text.trim();
+    if raw.is_empty() {
+        return all.iter().collect();
     }
+    let needle = raw.to_lowercase();
+    let mut hay = String::new();
     all.iter()
         .filter(|e| {
-            let mut hay = String::new();
+            hay.clear();
             let mut push = |part: &str| {
                 if !part.is_empty() {
                     hay.push(' ');
@@ -200,19 +230,28 @@ pub fn filtered_entries(s: &App, all: &[Entry]) -> Vec<Entry> {
             }
             hay.to_lowercase().contains(&needle)
         })
-        .cloned()
         .collect()
 }
 
-pub fn selected_entry(s: &App, filtered: &[Entry]) -> Option<Entry> {
+pub fn selected_entry<'a>(s: &App, filtered: &[&'a Entry]) -> Option<&'a Entry> {
     let sel = s.kernel.slots.get(&AUTOMATIONS).selected.as_deref();
-    sel.and_then(|k| filtered.iter().find(|e| e.key == k).cloned())
-        .or_else(|| filtered.first().cloned())
+    sel.and_then(|k| filtered.iter().copied().find(|e| e.key == k))
+        .or_else(|| filtered.first().copied())
 }
 
 pub fn multi_project(all: &[Entry]) -> bool {
     let set: HashSet<&str> = all.iter().map(|e| e.project_name.as_str()).collect();
     set.len() > 1
+}
+
+/// Whether `entry` is currently running (reported by the server or triggered via `Run now` before
+/// the server's next list response arrives, `packages/app/src/automations/model.ts`, `opencode#68521`).
+pub fn is_running(s: &App, entry: &Entry) -> bool {
+    entry.row.running
+        || matches!(
+            &s.kernel.slots.get(&AUTOMATIONS).mutate,
+            MutatePhase::Pending { key, op: Operation::Run } if *key == entry.key
+        )
 }
 
 pub fn is_loading(s: &App) -> bool {
@@ -296,10 +335,10 @@ pub fn mutate(s: &mut App, entry: &Entry, op: Operation, tx: &mut Tx) {
     }
     let Some(server) = st.servers.get(&entry.server).and_then(|v| v.server.clone()) else { return };
     let (srv_key, id, key) = (entry.server.clone(), entry.row.id.clone(), entry.key.clone());
-    let results = {
+    let (results, has_results) = {
         let st = s.kernel.slots.get_mut(&AUTOMATIONS);
         st.mutate = MutatePhase::Pending { key, op };
-        Arc::clone(&st.results)
+        (Arc::clone(&st.results), Arc::clone(&st.has_results))
     };
     let waker = (*s.waker).clone();
     if rune::task::spawn("automation-mutate", move || {
@@ -312,6 +351,7 @@ pub fn mutate(s: &mut App, entry: &Entry, op: Operation, tx: &mut Tx) {
         if let Ok(mut q) = results.lock() {
             q.push(BgResult::Mutated { server: srv_key, id, op, res });
         }
+        has_results.store(true, Ordering::Release);
         if let Some(w) = waker {
             w();
         }
@@ -358,8 +398,13 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
     let landed: Vec<BgResult> = {
         let st = s.kernel.slots.untracked(&AUTOMATIONS);
-        st.results.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+        if st.has_results.swap(false, Ordering::AcqRel) {
+            st.results.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
     };
+    let any_landed = !landed.is_empty();
     for msg in landed {
         match msg {
             BgResult::List { server, res } => {
@@ -448,16 +493,37 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
 
     let open = *s.route == Route::Automations && !s.settings_open();
-    let (any_rows, has_sel, fixture_mode) = {
-        let st = s.kernel.slots.untracked(&AUTOMATIONS);
-        (st.servers.values().any(|srv| !srv.rows.is_empty()), st.selected.is_some(), st.fixture_mode)
+    let stamp_now = |s: &App| PollStamp {
+        open,
+        runtime: crate::servers::runtime::version(),
+        sidecar: crate::servers::runtime::sidecar_stamp(),
+        route: rune::Tracked::version(&s.route),
+        settings_screen: s.kernel.slots.version(&crate::settings::SETTINGS_SCREEN),
+        tabs: rune::Tracked::version(&s.tabs),
+        home_return: rune::Tracked::version(&s.gestures.home_return_tab),
+        projects: (rune::Tracked::id(&s.projects), rune::Tracked::version(&s.projects)),
+        sessions: (rune::Tracked::id(&s.sessions), rune::Tracked::version(&s.sessions)),
+        checkout: s.checkout.version(),
+        default_dir: rune::Tracked::version(&s.default_dir),
+        locale: opencode_i18n::I18N.locale(),
+        slot: s.kernel.slots.version(&AUTOMATIONS),
     };
-    if any_rows && (open || changed || has_sel) {
+    let stamp = stamp_now(s);
+    let (stamp_changed, any_rows, has_sel, fixture_mode) = {
+        let st = s.kernel.slots.untracked(&AUTOMATIONS);
+        let stamp_changed = st.poll_stamp.get() != Some(stamp);
+        let due_passed = matches!(st.wake.get(), PollWake::Armed { due } if now + 1e-6 >= due);
+        if !changed && !any_landed && !stamp_changed && !due_passed {
+            return false;
+        }
+        (stamp_changed, st.servers.values().any(|srv| !srv.rows.is_empty()), st.selected.is_some(), st.fixture_mode)
+    };
+    if any_rows && ((open && stamp_changed) || changed) {
         let all = entries(s);
         let filtered = filtered_entries(s, &all);
-        let want_sel = selected_entry(s, &filtered).map(|e| e.key);
-        if s.kernel.slots.untracked(&AUTOMATIONS).selected != want_sel {
-            s.kernel.slots.get_mut(&AUTOMATIONS).selected = want_sel;
+        let want_sel = selected_entry(s, &filtered).map(|e| e.key.as_str());
+        if s.kernel.slots.untracked(&AUTOMATIONS).selected.as_deref() != want_sel {
+            s.kernel.slots.get_mut(&AUTOMATIONS).selected = want_sel.map(str::to_owned);
             changed = true;
         }
     } else if !any_rows && has_sel {
@@ -466,11 +532,22 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
 
     if fixture_mode {
-        s.kernel.slots.untracked(&AUTOMATIONS).wake.set(PollWake::Idle);
+        let st = s.kernel.slots.untracked(&AUTOMATIONS);
+        st.wake.set(PollWake::Idle);
+        st.poll_stamp.set(Some(stamp_now(s)));
         return changed;
     }
     let listed = crate::servers::runtime::listed();
-    let interval = if open { OPEN_INTERVAL_SECS } else { BG_INTERVAL_SECS };
+    // Poll faster while a run is in progress so its output appears soon after it finishes (`opencode#68521`).
+    let interval_for = |srv: &ServerState| -> f64 {
+        if open && srv.rows.iter().any(|r| r.running) {
+            RUNNING_INTERVAL_SECS
+        } else if open {
+            OPEN_INTERVAL_SECS
+        } else {
+            BG_INTERVAL_SECS
+        }
+    };
     let active_dir = match &*s.route {
         Route::Session { id, .. } => s.session(id).map(|i| i.directory.clone()),
         Route::Draft(_) => Some(s.draft_dir().to_owned()),
@@ -488,7 +565,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             st.servers.iter().find_map(|(k, srv)| {
                 srv.rows
                     .iter()
-                    .find(|r| entry_key(k, &r.id) == sel_key)
+                    .find(|r| matches_entry_key(k, &r.id, sel_key))
                     .filter(|r| !r.directory.is_empty())
                     .map(|r| (k.clone(), r.directory.clone()))
             })
@@ -499,6 +576,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
     let is_due = |srv: &ServerState| -> bool {
         let offered = srv.commands.values().any(|c| *c == CmdOffer::Offered);
+        let interval = interval_for(srv);
         match srv.phase {
             FetchPhase::Idle => true,
             FetchPhase::Loaded { last_at } if (!srv.rows.is_empty() || offered) && now - last_at >= interval => true,
@@ -582,17 +660,23 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    let mut spawn_failed = false;
     if !to_fetch.is_empty() || !to_check_cmd.is_empty() {
-        let results = Arc::clone(&s.kernel.slots.untracked(&AUTOMATIONS).results);
+        let (results, has_results) = {
+            let st = s.kernel.slots.untracked(&AUTOMATIONS);
+            (Arc::clone(&st.results), Arc::clone(&st.has_results))
+        };
         let waker = s.launch.inbox_wake.clone().or_else(|| (*s.waker).clone());
 
         for (key, server) in to_fetch {
-            let (results, waker, key_back) = (Arc::clone(&results), waker.clone(), key.clone());
+            let (results, has_results, waker, key_back) =
+                (Arc::clone(&results), Arc::clone(&has_results), waker.clone(), key.clone());
             if rune::task::spawn("automations-list", move || {
                 let res = server.list_automations().map_err(|e| e.to_string());
                 if let Ok(mut q) = results.lock() {
                     q.push(BgResult::List { server: key, res });
                 }
+                has_results.store(true, Ordering::Release);
                 if let Some(w) = waker {
                     w();
                 }
@@ -601,16 +685,19 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             && let Some(srv) = s.kernel.slots.get_mut(&AUTOMATIONS).servers.get_mut(&key_back)
             {
                 srv.phase = FetchPhase::Idle;
+                spawn_failed = true;
             }
         }
 
         for (key, server, directory) in to_check_cmd {
-            let (results, waker, key_back, dir_back) = (Arc::clone(&results), waker.clone(), key.clone(), directory.clone());
+            let (results, has_results, waker, key_back, dir_back) =
+                (Arc::clone(&results), Arc::clone(&has_results), waker.clone(), key.clone(), directory.clone());
             if rune::task::spawn("automations-cmd", move || {
                 let offered = server.has_slash_command(&directory, "automation").unwrap_or(false);
                 if let Ok(mut q) = results.lock() {
                     q.push(BgResult::Command { server: key, directory, offered });
                 }
+                has_results.store(true, Ordering::Release);
                 if let Some(w) = waker {
                     w();
                 }
@@ -619,6 +706,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             && let Some(srv) = s.kernel.slots.get_mut(&AUTOMATIONS).servers.get_mut(&key_back)
             {
                 srv.commands.remove(&dir_back);
+                spawn_failed = true;
             }
         }
     }
@@ -632,6 +720,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         .values()
         .filter_map(|srv| {
             let offered = srv.commands.values().any(|c| *c == CmdOffer::Offered);
+            let interval = interval_for(srv);
             match srv.phase {
                 FetchPhase::Loaded { last_at } if !srv.rows.is_empty() || offered => Some(last_at + interval),
                 FetchPhase::Failed { last_at } if offered => Some(last_at + interval),
@@ -645,6 +734,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(due);
     }
     st.wake.set(wake);
+    st.poll_stamp.set((!spawn_failed).then(|| stamp_now(s)));
 
     changed
 }

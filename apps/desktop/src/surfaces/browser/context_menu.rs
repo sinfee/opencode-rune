@@ -28,7 +28,10 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             app.workspace_panes.browser.host.drain_diagnostics().collect();
         log_diagnostics(app, records);
     }
-    if !app.workspace_panes.browser.save_dialog_open
+    if !rune::Tracked::untracked(&app.workspace_panes.browser).save_dialog_open
+        && rune::Tracked::untracked(&app.workspace_panes.browser)
+            .host
+            .has_download_save_requests()
         && let Some(req) = app.workspace_panes.browser.host.pop_download_save_request()
     {
         open_download_save_dialog(app, req, tx);
@@ -420,11 +423,16 @@ impl App {
     /// Routes host-bridged browser text copies/cuts (`EngineMsg::CopiedText`) and Copy image
     /// results (`EngineMsg::CopiedImage`) to Rune's host clipboard.
     pub(super) fn copy_browser_clipboard(&mut self) {
-        let texts: Vec<String> = self.workspace_panes.browser.host.drain_copied_texts().collect();
-        for text in texts {
-            self.later(Box::new(move |_s: &mut App, tx: &mut Tx| {
-                tx.copy(text);
-            }));
+        if rune::Tracked::untracked(&self.workspace_panes.browser).host.has_copied_texts() {
+            let texts: Vec<String> = self.workspace_panes.browser.host.drain_copied_texts().collect();
+            for text in texts {
+                self.later(Box::new(move |_s: &mut App, tx: &mut Tx| {
+                    tx.copy(text);
+                }));
+            }
+        }
+        if !rune::Tracked::untracked(&self.workspace_panes.browser).host.has_copied_images() {
+            return;
         }
         let images: Vec<Result<String, String>> =
             self.workspace_panes.browser.host.drain_copied_images().collect();

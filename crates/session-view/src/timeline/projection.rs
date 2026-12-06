@@ -50,6 +50,11 @@ pub struct Projection {
     /// Which projection made the rows: a virtual list keeps the keys of the last commit given
     /// the same one (`El::virtual_rows_version`).
     pub generation: u64,
+    /// Monotonic counter incremented on every newly constructed `Projection`, even when
+    /// `same_keys` reuses `generation`, so `El::virtual_row_heights_version` invalidates when
+    /// per-row fields (`live`, `streaming`, `pt`, `under`, `divider`, `above`, `below`, `top`)
+    /// change under identical keys.
+    pub content_generation: u64,
 }
 
 impl Projection {
@@ -74,7 +79,9 @@ impl Projection {
             GENERATION.set(g);
             g
         });
-        let mut p = Projection { spans, starts, len, seams: Vec::new(), turns, older, generation };
+        let content_generation = CONTENT_GENERATION.get().wrapping_add(1);
+        CONTENT_GENERATION.set(content_generation);
+        let mut p = Projection { spans, starts, len, seams: Vec::new(), turns, older, generation, content_generation };
         p.seams = p.space_seams(t, prev);
         // The first row with messages still to land above takes no room over it: the row that
         // lands above it brings the room between them (`rhythm::space_at`), so the first row is
@@ -183,7 +190,6 @@ struct Global {
     full_codemode: bool,
     flatten_code_mode: bool,
     fold_user: bool,
-    viewport: u32,
     revert: Option<String>,
     /// The Sources experiment, whose chip leads finished turns' footers (`RowContent::TurnFooter`).
     sources: bool,
@@ -251,10 +257,51 @@ impl Session {
 /// The sessions whose projections are kept: the open one, and tabs/subagents visited beside it.
 const KEPT: usize = 16;
 
+#[derive(Clone)]
+struct OwnedSessionKey(u64, String);
+
+trait SessionKey {
+    fn parts(&self) -> (u64, &str);
+}
+
+impl SessionKey for OwnedSessionKey {
+    fn parts(&self) -> (u64, &str) { (self.0, &self.1) }
+}
+
+impl SessionKey for (u64, &str) {
+    fn parts(&self) -> (u64, &str) { *self }
+}
+
+impl PartialEq for OwnedSessionKey {
+    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
+}
+
+impl Eq for OwnedSessionKey {}
+
+impl Hash for OwnedSessionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.parts().hash(state) }
+}
+
+impl<'a> std::borrow::Borrow<dyn SessionKey + 'a> for OwnedSessionKey {
+    fn borrow(&self) -> &(dyn SessionKey + 'a) { self }
+}
+
+impl PartialEq for dyn SessionKey + '_ {
+    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
+}
+
+impl Eq for dyn SessionKey + '_ {}
+
+impl Hash for dyn SessionKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.parts().hash(state) }
+}
+
 thread_local! {
-    static SESSIONS: RefCell<SessionLru<(u64, String), Session, KEPT>> = RefCell::new(SessionLru::new());
+    static SESSIONS: RefCell<SessionLru<OwnedSessionKey, Session, KEPT>> = RefCell::new(SessionLru::new());
     /// Each projection's number; 0 is the empty one.
     static GENERATION: Cell<u64> = const { Cell::new(0) };
+    /// Each constructed projection's content number; 0 is the empty default.
+    static CONTENT_GENERATION: Cell<u64> = const { Cell::new(0) };
     /// Moves when a partial projection was filled in, so the timeline's region builds again.
     static WANTED: Cell<u64> = const { Cell::new(0) };
 }
@@ -276,7 +323,6 @@ pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
         full_codemode: inp.full_codemode,
         flatten_code_mode: inp.flatten_code_mode,
         fold_user,
-        viewport: crate::fold::viewport(s, &t.session).to_bits(),
         revert: inp.revert.map(str::to_owned),
         sources: s.knobs().get(&crate::knobs::SOURCES_ENABLED) > 0.5,
         scale: crate::scroller::device_scale().to_bits(),
@@ -285,15 +331,16 @@ pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
     // Only a reader at the end can start with the newest rows: one scrolled up needs the row it
     // stands on.
     let partial = s.ends().at_end(&t.session);
-    let session_key = (s.transcript_source_id(), t.session.clone());
+    let source_id = s.transcript_source_id();
+    let lookup = (source_id, t.session.as_str());
     if let Some(rows) = SESSIONS.with_borrow_mut(|m| {
-        m.get_mut(&session_key)
+        m.get_mut(&lookup as &dyn SessionKey)
             .filter(|k| k.global == global && k.version == version && k.tail == tail)
             .map(|k| k.rows.clone())
     }) {
         return rows;
     }
-    let kept = SESSIONS.with_borrow_mut(|m| m.remove(&session_key));
+    let kept = SESSIONS.with_borrow_mut(|m| m.remove(&lookup as &dyn SessionKey));
     let session = match kept {
         Some(k) if k.global == global => update(s, t, &inp, k, version, tail).unwrap_or_else(|g| first(s, t, &inp, g, version, tail_of(s, t, &inp), false)),
         Some(_) => first(s, t, &inp, global, version, tail, false),
@@ -301,7 +348,7 @@ pub fn rows<S: TimelineHost>(s: &S, t: &Transcript) -> Rc<Projection> {
     };
     let rows = session.rows.clone();
     SESSIONS.with_borrow_mut(|m| {
-        m.insert_or_evict(session_key, session);
+        m.insert_or_evict(OwnedSessionKey(source_id, t.session.clone()), session);
     });
     rows
 }
@@ -696,19 +743,22 @@ pub fn wanted() -> u64 {
 /// whose build of the timeline shows it ([`wanted`]).
 pub fn poll<S: TimelineHost>(s: &S, tx: &mut rune::Tx) -> bool {
     let Some(id) = s.active_session_id() else { return false };
-    let key = (s.transcript_source_id(), id.to_owned());
+    let source_id = s.transcript_source_id();
+    let lookup = (source_id, id);
     let version = s.transcript_version(id);
     // A transcript that changed since its timeline last built projects in its next build.
-    let due = SESSIONS.with_borrow(|m| m.get(&key).is_some_and(|k| k.top() > 0 && Some(k.version) == version));
+    let due = SESSIONS.with_borrow(|m| {
+        m.get(&lookup as &dyn SessionKey).is_some_and(|k| k.top() > 0 && Some(k.version) == version)
+    });
     if !due {
         return false;
     }
     let filled = s.with_transcript(id, |t| {
-        let Some(k) = SESSIONS.with_borrow_mut(|m| m.remove(&key)) else { return false };
+        let Some(k) = SESSIONS.with_borrow_mut(|m| m.remove(&lookup as &dyn SessionKey)) else { return false };
         let inp = Inputs::read(s, t);
         let (k, landed) = fill(s, t, &inp, k);
         SESSIONS.with_borrow_mut(|m| {
-            m.insert_or_evict(key, k);
+            m.insert_or_evict(OwnedSessionKey(source_id, id.to_owned()), k);
         });
         landed
     });

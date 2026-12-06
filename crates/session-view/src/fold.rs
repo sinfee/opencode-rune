@@ -38,14 +38,25 @@ pub struct Fold {
     pub past: bool,
 }
 
+/// Default timeline viewport width before narrow-pane folding measurement.
+pub fn default_viewport() -> f32 {
+    crate::style::content_w() + crate::style::sides()
+}
+
+/// Whether `text` can change fold state with viewport width (`lines` skips measuring when
+/// `text.len() <= 30 * OVER` or `hard > OVER`).
+pub fn needs_viewport(text: &str) -> bool {
+    text.len() > 30 * OVER && text.trim_end().split('\n').count() <= OVER
+}
+
 /// Timeline viewport width for prompt folding (clamped to the content column so wide window
 /// resizes don't invalidate row memos).
 pub fn viewport<S: TimelineHost>(s: &S, session: &str) -> f32 {
     let v = s
         .fold_user_messages()
-        .then(|| rune::memo::layout_with(&format!("scroll-{session}"), |r| r[2].min(crate::style::content_w() + crate::style::sides())))
+        .then(|| rune::memo::layout_with(&format!("scroll-{session}"), |r| r[2].min(default_viewport())))
         .flatten()
-        .unwrap_or(crate::style::content_w() + crate::style::sides());
+        .unwrap_or_else(default_viewport);
     VIEWPORT_W.set(v);
     v
 }
@@ -72,9 +83,12 @@ pub fn place<'a, S: TimelineHost>(s: &'a S, session: &'a str) -> impl Fn(&str) -
     }
 }
 
+/// Prefix of [`key`], for allocation-free disclosure lookups.
+pub const KEY_PREFIX: &str = "user-expanded:";
+
 /// The `expanded` key of an opened prompt, Desktop's disclosure key.
 pub fn key(id: &str) -> String {
-    format!("user-expanded:{id}")
+    format!("{KEY_PREFIX}{id}")
 }
 
 /// The width a prompt's words wrap at in a timeline viewport `viewport` points wide: the row is

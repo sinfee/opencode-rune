@@ -173,6 +173,7 @@ pub fn make_signal(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
     let pin = JsVal::pin(ctx, s)
         .ok_or_else(|| JsError::runtime(format!("failed to pin host signal {name}")))?;
     vmx.half.signals.borrow_mut().insert(key, pin);
+    vmx.half.note_signal(name);
     Ok(s)
 }
 
@@ -394,8 +395,9 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
         Dep::Server => (app.server_key(), app.can_write()).hash(&mut h),
         Dep::Servers => servers_version(app).hash(&mut h),
         Dep::Contract(id) => store::contract_generation(id).hash(&mut h),
-        Dep::Dev(name) => format!("{:?}", diag::get(app, name)).hash(&mut h),
+        Dep::Dev(name) => super::ui::surfaces::hash_data(&diag::get(app, name), &mut h),
         Dep::Console => super::console::version().hash(&mut h),
+        Dep::Perf => crate::shell::perf::dep_version(app).hash(&mut h),
         Dep::Diff(session) => super::native::diff::version(app, session).hash(&mut h),
         Dep::DiffMode => (app.kernel.slots.get(&crate::review::REVIEW).diff_mode
             == rune_kit::diff::DiffMode::Split)
@@ -468,7 +470,7 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
                 sel.model.provider,
                 sel.model.id,
                 sel.model.variant,
-                app.composer_ext.pickers.models.len(),
+                app.composer_ext.pickers.catalog.models.len(),
                 app.composer_ext.pickers.open().map(crate::pickers::Kind::key),
                 crate::quote::QuoteHost::quote_session(app).is_some(),
             )
@@ -514,9 +516,7 @@ pub fn servers_version(app: &App) -> u64 {
     crate::servers::version().hash(&mut h);
     crate::servers::runtime::version().hash(&mut h);
     crate::servers::health::version().hash(&mut h);
-    let mut health: Vec<_> = app.plugins.shared.facts.health.iter().collect();
-    health.sort();
-    health.hash(&mut h);
+    rune::Tracked::untracked(&app.plugins).shared.facts.health_version.hash(&mut h);
     h.finish()
 }
 

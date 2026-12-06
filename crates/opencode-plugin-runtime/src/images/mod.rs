@@ -7,6 +7,7 @@ pub mod load;
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune::{Image, ImageCache, Pixels};
@@ -72,6 +73,10 @@ pub struct Images {
     next_surface_gen: u64,
     /// What the readers read, already decoding, waiting for the poll.
     fetched: Arc<Mutex<Vec<Fetched>>>,
+    /// Lock-free hint set under `fetched` mutex on push and cleared under it when drained empty.
+    fetched_pending: Arc<AtomicBool>,
+    /// Number of `map` entries currently in `Load::Decoding`, avoiding idle full-map scans.
+    decoding_count: usize,
     /// Drained once by `poll()` when `update_rgba` upgrades or resizes a surface.
     surface_notify: SurfaceNotify,
 }
@@ -164,7 +169,11 @@ impl Images {
             if count < MAX_PLUGIN_VM_IMAGES && total_bytes.saturating_add(incoming_bytes) <= MAX_PLUGIN_VM_IMAGE_BYTES {
                 break;
             }
-            self.map.remove(&id);
+            if let Some(removed) = self.map.remove(&id)
+                && matches!(removed.load, Load::Decoding { .. })
+            {
+                self.decoding_count = self.decoding_count.saturating_sub(1);
+            }
             count = count.saturating_sub(1);
             total_bytes = total_bytes.saturating_sub(sz);
         }
@@ -172,10 +181,56 @@ impl Images {
 
     /// Plugin `plugin`'s SVG image, rasterized at twice its own size.
     pub fn add_svg(&mut self, plugin: &str, svg: &str) -> u32 {
+        self.add_svg_with_vm(plugin, None, svg)
+    }
+
+    /// Inserts an SVG image tagged with `vm` so hot reload and error recovery reap orphaned handles.
+    pub fn add_svg_with_vm(&mut self, plugin: &str, vm: Option<u64>, svg: &str) -> u32 {
         let Some(cache) = self.cache().cloned() else { return 0 };
+        if svg.is_empty() {
+            return 0;
+        }
         let bytes: Arc<[u8]> = svg.as_bytes().into();
+        if vm.is_some() {
+            self.evict_vm_images(plugin, bytes.len());
+        }
         let image = cache.load(bytes.clone());
-        self.insert(plugin, None, Load::Decoding { image, bytes }, None)
+        self.insert(plugin, vm, Load::Decoding { image, bytes }, None)
+    }
+
+    /// Clones handles of currently decoding images so a non-realtime headless snapshot run can
+    /// wait for them to finish without holding the image-store borrow across any yield.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pending_decodes(&self) -> Vec<Image> {
+        if self.decoding_count == 0 {
+            return Vec::new();
+        }
+        self.map
+            .values()
+            .filter_map(|e| match &e.load {
+                Load::Decoding { image, .. } if !image.is_ready() => Some(image.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Clones the decoding handle for `id` when it is still decoding (used strictly by
+    /// non-realtime headless `--snap` runs to avoid missing a final-frame SVG raster).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pending_decode(&self, id: u32) -> Option<Image> {
+        match &self.map.get(&id)?.load {
+            Load::Decoding { image, .. } if !image.is_ready() => Some(image.clone()),
+            _ => None,
+        }
+    }
+
+    /// Transitions a single ready decoding handle `id` to loaded/failed without touching other
+    /// images or `surface_notify`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn settle_decoded(&mut self, id: u32) {
+        if matches!(self.map.get(&id).map(|e| &e.load), Some(Load::Decoding { image, .. }) if image.is_ready()) {
+            let _ = self.step(id, LoadEvent::Decoded);
+        }
     }
 
     fn valid_surface_bytes(width: u32, height: u32) -> Option<usize> {
@@ -261,6 +316,9 @@ impl Images {
                     }
                     None => Pixels::from_rgba(width, height, bytes),
                 };
+                if matches!(entry.load, Load::Decoding { .. }) {
+                    self.decoding_count = self.decoding_count.saturating_sub(1);
+                }
                 self.next_surface_gen = self.next_surface_gen.wrapping_add(1).max(1);
                 entry.vm = vm;
                 entry.load = Load::Surface { pixels, size: [width, height], handle_gen: self.next_surface_gen };
@@ -330,6 +388,9 @@ impl Images {
     }
 
     fn insert(&mut self, plugin: &str, vm: Option<u64>, load: Load, source_key: Option<(String, Option<u32>)>) -> u32 {
+        if matches!(load, Load::Decoding { .. }) {
+            self.decoding_count += 1;
+        }
         let now = self.next_tick();
         self.next += 1;
         self.map.insert(self.next, Entry { plugin: plugin.to_owned(), vm, load, source_key, last_used: Cell::new(now) });
@@ -356,6 +417,7 @@ impl Images {
         guard.1 += 1;
         drop(guard);
         let fetched = self.fetched.clone();
+        let fetched_pending = self.fetched_pending.clone();
         let pool_w = pool.clone();
         if rune::task::spawn("plugin-images-read", move || {
             let mut active = ActiveGuard { pool: pool_w.clone(), armed: true };
@@ -382,7 +444,11 @@ impl Images {
                     };
                     (img, bytes)
                 });
-                fetched.lock().unwrap_or_else(|e| e.into_inner()).push((id, read));
+                {
+                    let mut q = fetched.lock().unwrap_or_else(|e| e.into_inner());
+                    q.push((id, read));
+                    fetched_pending.store(true, Ordering::Release);
+                }
                 waker();
             }
         })
@@ -434,6 +500,9 @@ impl Images {
                 .map(|(&id, _)| id);
             let Some(id) = oldest else { break };
             if let Some(removed) = self.map.remove(&id) {
+                if matches!(removed.load, Load::Decoding { .. }) {
+                    self.decoding_count = self.decoding_count.saturating_sub(1);
+                }
                 pixels = pixels.saturating_sub(weight_of(&removed));
                 if let Some((key, max_size)) = removed.source_key {
                     self.by_source.remove(&(removed.plugin, key, max_size));
@@ -446,26 +515,61 @@ impl Images {
     /// Steps every image whose bytes landed or whose decode settled; true when what a render
     /// reads moved. At rest it does nothing.
     pub fn poll(&mut self) -> bool {
-        let fetched = std::mem::take(&mut *self.fetched.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut changed = std::mem::take(&mut self.surface_notify) == SurfaceNotify::Changed;
+        self.poll_checking_only("").0
+    }
+
+    /// Polls pending fetches and decodes. Returns `(any_changed, all_changed_owned_by_plugin)`.
+    /// When `plugin` is empty or `surface_notify` fired, the second boolean is `false`.
+    pub fn poll_checking_only(&mut self, plugin: &str) -> (bool, bool) {
+        let has_fetched = self.fetched_pending.load(Ordering::Acquire);
+        let surface_changed = std::mem::take(&mut self.surface_notify) == SurfaceNotify::Changed;
+        if !has_fetched && !surface_changed && self.decoding_count == 0 {
+            return (false, false);
+        }
+        let fetched = if has_fetched {
+            let mut q = self.fetched.lock().unwrap_or_else(|e| e.into_inner());
+            let items = std::mem::take(&mut *q);
+            self.fetched_pending.store(false, Ordering::Release);
+            items
+        } else {
+            Vec::new()
+        };
+        let mut changed = surface_changed;
+        let mut only_plugin = !plugin.is_empty() && !surface_changed;
         for (id, read) in fetched {
-            changed |= self.step(id, LoadEvent::Fetched(read));
+            let owned = !plugin.is_empty() && self.map.get(&id).is_some_and(|e| e.plugin == plugin);
+            if self.step(id, LoadEvent::Fetched(read)) {
+                changed = true;
+                only_plugin &= owned;
+            }
         }
-        let settled: Vec<u32> = self
-            .map
-            .iter()
-            .filter(|(_, e)| matches!(&e.load, Load::Decoding { image, .. } if image.is_ready()))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in settled {
-            changed |= self.step(id, LoadEvent::Decoded);
+        if self.decoding_count > 0 {
+            let settled: Vec<u32> = self
+                .map
+                .iter()
+                .filter(|(_, e)| matches!(&e.load, Load::Decoding { image, .. } if image.is_ready()))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in settled {
+                let owned = !plugin.is_empty() && self.map.get(&id).is_some_and(|e| e.plugin == plugin);
+                if self.step(id, LoadEvent::Decoded) {
+                    changed = true;
+                    only_plugin &= owned;
+                }
+            }
         }
-        changed
+        (changed, changed && only_plugin)
     }
 
     fn step(&mut self, id: u32, event: LoadEvent) -> bool {
         let Some(entry) = self.map.get_mut(&id) else { return false };
+        let was_decoding = matches!(entry.load, Load::Decoding { .. });
         let (next, effect) = std::mem::replace(&mut entry.load, Load::Fetching).step(event);
+        match (was_decoding, matches!(next, Load::Decoding { .. })) {
+            (false, true) => self.decoding_count += 1,
+            (true, false) => self.decoding_count = self.decoding_count.saturating_sub(1),
+            _ => {}
+        }
         entry.load = next;
         effect == Some(LoadEffect::Changed)
     }
@@ -479,19 +583,37 @@ impl Images {
 
     pub fn remove(&mut self, plugin: &str, id: u32) {
         if self.map.get(&id).is_some_and(|e| e.plugin == plugin) {
-            self.map.remove(&id);
+            if let Some(removed) = self.map.remove(&id)
+                && matches!(removed.load, Load::Decoding { .. })
+            {
+                self.decoding_count = self.decoding_count.saturating_sub(1);
+            }
             self.by_source.retain(|_, v| *v != id);
         }
     }
 
     /// Releases live RGBA surfaces created by older VMs of `plugin` (hot reload cleanup).
     pub fn reap_vm(&mut self, plugin: &str, keep_vm: Option<u64>) {
-        self.map.retain(|_, e| !(e.plugin == plugin && e.vm.is_some() && e.vm != keep_vm));
+        let decoding = &mut self.decoding_count;
+        self.map.retain(|_, e| {
+            let keep = !(e.plugin == plugin && e.vm.is_some() && e.vm != keep_vm);
+            if !keep && matches!(e.load, Load::Decoding { .. }) {
+                *decoding = decoding.saturating_sub(1);
+            }
+            keep
+        });
     }
 
     /// Forgets everything plugin `plugin` handed over or loaded (it stopped).
     pub fn forget(&mut self, plugin: &str) {
-        self.map.retain(|_, e| e.plugin != plugin);
+        let decoding = &mut self.decoding_count;
+        self.map.retain(|_, e| {
+            let keep = e.plugin != plugin;
+            if !keep && matches!(e.load, Load::Decoding { .. }) {
+                *decoding = decoding.saturating_sub(1);
+            }
+            keep
+        });
         self.by_source.retain(|(p, _, _), _| p != plugin);
     }
 }

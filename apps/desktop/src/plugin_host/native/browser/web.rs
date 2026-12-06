@@ -168,7 +168,7 @@ pub fn version(app: &App) -> u64 {
     (
         rune::Tracked::untracked(&app.composer).focused,
         side.focus.is_focused(),
-        format!("{:?}", side.active_pane_focus),
+        side.active_pane_focus,
     )
         .hash(&mut h);
     app.panel_session_id()
@@ -176,6 +176,14 @@ pub fn version(app: &App) -> u64 {
         .map(|st| st.visibility.open())
         .hash(&mut h);
     h.finish()
+}
+
+pub fn has_pages(_: &App, _include_find: bool) -> bool {
+    false
+}
+
+pub fn engine_state_hash(_: &App) -> Option<u64> {
+    None
 }
 
 pub fn pages(_: &App, _include_find: bool) -> Vec<(String, u64)> {

@@ -1,27 +1,27 @@
 {
-  "generated_at": "2026-12-05",
+  "generated_at": "2026-12-06",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "612bedeb7509a2ce7e52a97457e4ef2af9babe5a",
+  "upstream_head": "8688d2f7d4b706852ffb888705b3fc06b4aed8a1",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "54fae3a4f1",
-  "post_1114_commit_count": 1364,
-  "post_1114_in_ledger": 467,
-  "post_1114_skipped": 897,
+  "rune_desktop_head": "cf5abd7998",
+  "post_1114_commit_count": 1406,
+  "post_1114_in_ledger": 474,
+  "post_1114_skipped": 932,
   "post_1114_skipped_breakdown": {
-    "test-only": 60,
+    "test-only": 64,
     "ci-bench-deps": 47,
-    "docs-site-data": 133,
+    "docs-site-data": 136,
     "tui-only": 48,
-    "cli-acp-only": 53,
-    "server-core-ai-codemode-internal": 556
+    "cli-acp-only": 61,
+    "server-core-ai-codemode-internal": 576
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 488,
+  "total_ledger_rows": 495,
   "status_counts": {
-    "have it": 362,
-    "not applicable": 124,
+    "have it": 366,
+    "not applicable": 127,
     "differs on purpose": 1,
     "partly": 1,
     "missing": 0
@@ -12763,6 +12763,242 @@
       "status": "not applicable",
       "rune_files": [],
       "status_evidence": "Release version bump and CHANGELOG.md commit only; zero runtime or UI code changed.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-468",
+      "window": "post-1120",
+      "pr": 68452,
+      "sha": "5b2875caf8",
+      "title": "feat(ui): step through an agent reply's images with the arrow keys",
+      "merged": "2026-12-05",
+      "packages": [
+        "session-ui",
+        "ui"
+      ],
+      "main_files": [
+        "packages/ui/src/components/image-preview.tsx",
+        "packages/session-ui/src/components/image-preview.tsx",
+        "packages/session-ui/src/tools/tool-result-images.tsx"
+      ],
+      "summary": "Lets Left/Right arrow keys step through all previewable images of an agent reply across assistant messages and tool results while at fit, stopping at ends, keeping zoomed images stationary, and moving the hidden origin mark to the shown thumbnail.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/images/viewer.rs",
+        "crates/session-view/src/images/mod.rs"
+      ],
+      "status_evidence": "PR #2481 (dev 6aa9fa553f) adds GalleryItem::{Attachment, Markdown}, GalleryStrip, and reply_strip() collecting Markdown and tool-result images across one assistant turn in timeline order, moves HELD with Viewing.id on step, and ignores Shift+Arrow or arrows while zoomed (zoom.owns_escape()).",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-469",
+      "window": "post-1120",
+      "pr": 68157,
+      "sha": "d257125e95",
+      "title": "feat(app): support @mentioning attached prompt media",
+      "merged": "2026-12-05",
+      "packages": [
+        "app",
+        "session-ui",
+        "ui",
+        "core"
+      ],
+      "main_files": [
+        "packages/app/src/composer/attachments/attachments.ts",
+        "packages/app/src/composer/prompt-parts.ts",
+        "packages/app/src/composer/editor/editor.tsx",
+        "packages/app/src/composer/editor/interaction.ts",
+        "packages/app/src/composer/request.ts",
+        "packages/session-ui/src/components/message-file.ts"
+      ],
+      "summary": "Supports @-mentioning attached prompt images, PDFs, and path-referenced files inline in the composer, with auto-mention on pasted images, Alt+Click on attachment chips, popover highlight/dim sync, pill demotion on removal, wire serialization/deduplication, and queued edit round-tripping.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/prompt.rs",
+        "crates/opencode-kit/src/mention.rs",
+        "crates/opencode-kit/src/model/attachment.rs",
+        "crates/opencode-kit/src/client/rewrite.rs",
+        "features/mentions/src/attachment.rs",
+        "features/mentions/src/index.rs",
+        "features/mentions/src/list.rs",
+        "features/mentions/src/wire.rs",
+        "crates/session-view/src/composer/attachments.rs",
+        "apps/desktop/src/shell/view/composer.rs"
+      ],
+      "status_evidence": "PR #2514 (dev 7c2c22d71e) adds Attachment mention wire/parsing/deduplication in opencode-kit, Attached section + thumbnail leads + unique label/insertion/demotion helpers in features/mentions, focus ring/dim + Alt+Click + pasted-image auto-mention in session-view/desktop composer, and queued edit pill round-tripping.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-470",
+      "window": "post-1120",
+      "pr": 68531,
+      "sha": "3bf3459ead",
+      "title": "refactor(ai): rename providerMetadata to native",
+      "merged": "2026-12-05",
+      "packages": [
+        "ai",
+        "core",
+        "plugin"
+      ],
+      "main_files": [
+        "packages/ai/src/schema/messages.ts",
+        "packages/core/src/session/hook-message.ts",
+        "packages/plugin/src/message.ts",
+        "packages/plugin/src/effect/session.ts",
+        "packages/plugin/src/promise/session.ts"
+      ],
+      "summary": "Renames providerMetadata to native across packages/ai and packages/core and adds a TypeScript compatibility wrapper for server-side @opencode/plugin session hooks.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side AI SDK, core runner, and @opencode/plugin server hook TypeScript types only; zero desktop/GUI code changed and Rune desktop does not reference providerMetadata.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-471",
+      "window": "post-1120",
+      "pr": 68521,
+      "sha": "0cf4becdfa",
+      "title": "feat(app): show when an automation is running after Run now",
+      "merged": "2026-12-05",
+      "packages": [
+        "app",
+        "core",
+        "schema",
+        "client"
+      ],
+      "main_files": [
+        "packages/schema/src/automation.ts",
+        "packages/app/src/automations/model.ts",
+        "packages/app/src/automations/source.ts",
+        "packages/app/src/automations/route.tsx",
+        "packages/app/src/automations/view.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Shows a running spinner in the Automations list row and inspector header/Run now button immediately after clicking Run now and while the server reports running: true, and polls every 1s while Automations is open with a running row.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-kit/src/model/automation.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "apps/desktop/src/surfaces/automations/source.rs",
+        "apps/desktop/src/surfaces/automations/list.rs",
+        "apps/desktop/src/surfaces/automations/detail.rs"
+      ],
+      "status_evidence": "PR #2520 (dev d454b92496) parses running on AutomationInfo, adds source::is_running + 1s open fast-polling when any row is running, swaps list row icon/dot and inspector header/Run now button to Loader spinners + ButtonVariant::Loading, and adds automations.{action,status}.running to official/en.json.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-472",
+      "window": "post-1120",
+      "pr": 68593,
+      "sha": "7afed493a9",
+      "title": "feat(app): contextual + dropdown and clean 4-card empty side panel",
+      "merged": "2026-12-06",
+      "packages": [
+        "app",
+        "gui-plugins"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/plugin/new-tab-machine.ts",
+        "packages/app/src/runtime/plugin/panels.tsx",
+        "packages/app/src/runtime/plugin/side-region.tsx",
+        "packages/app/src/session/commands/use-session-commands.tsx",
+        "packages/gui-plugins/src/browser/renderer.tsx"
+      ],
+      "summary": "Replaces the auto-opened New tab page with a contextual + dropdown menu (also triggered via Mod+T) and a clean 4-card empty side panel, moves Browser to a session.panel launcher at order 15, and keeps Mod+T inside browser tabs opening a new browser tab.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "features/panels/src/state/mod.rs",
+        "features/panels/src/state/actions.rs",
+        "features/panels/src/menus.rs",
+        "features/panels/src/keys.rs",
+        "features/panels/src/view/pane.rs",
+        "features/panels/src/view/strip.rs",
+        "plugins/browser/init.js",
+        "apps/desktop/src/plugin_host/bridge/commands.rs",
+        "apps/desktop/src/shell/panels.rs",
+        "apps/desktop/src/stories/shell/side.rs"
+      ],
+      "status_evidence": "PR #2540 (dev 2089da6605) ports the contextual + dropdown menu with keyboard nav and Mod+T trigger, clean 4-card empty side panel without synthetic New tab auto-open, Browser session.panel launcher, and browser-scoped Mod+T.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "UPSTREAM"
+    },
+    {
+      "id": "UP-473",
+      "window": "post-1120",
+      "pr": 68428,
+      "sha": "a444549c11",
+      "title": "refactor: cut CI test time by eliminating waits and redundant permutations",
+      "merged": "2026-12-05",
+      "packages": [
+        "app",
+        "cli",
+        "client",
+        "core",
+        "gui-plugins",
+        "merman",
+        "sdk",
+        "server",
+        "session-ui",
+        "tui",
+        "util"
+      ],
+      "main_files": [
+        "packages/app/package.json",
+        "packages/app/playwright.config.ts",
+        "packages/client/src/solid/connection.ts",
+        "packages/gui-plugins/package.json",
+        "packages/merman/src/flowchart/drawing.ts"
+      ],
+      "summary": "Refactors Bun/Playwright test scripts, removes redundant test permutations and sleeps, and adds test-only timing/constructor hooks (e.g. optional reconnectDelay defaulting to 1000ms) with zero runtime behavior changes.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "CI/test harness optimization and test-only timing injection (optional reconnectDelay keeping default 1000ms in solid/connection.ts, bun/playwright test scripts, test helper extraction); zero desktop runtime behavior changed.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-474",
+      "window": "post-1120",
+      "pr": 68600,
+      "sha": "8688d2f7d4",
+      "title": "feat(core): add experimental stateful Code Mode REPL",
+      "merged": "2026-12-05",
+      "packages": [
+        "core",
+        "codemode",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/codemode/repl.ts",
+        "packages/codemode/src/codemode/codemode.ts",
+        "packages/schema/src/config/flag.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Adds an opt-in server-side stateful Code Mode REPL (codemode_repl flag, not in ui flags) persisting top-level declarations to SQLite across execute calls, regenerating OpenAPI/client types.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side core/codemode REPL runtime and SQLite migration only (codemode_repl is not in schema flag.ui); packages/client/src/promise/generated/types.ts adds only the 1-line generated ConfigEntry field with zero desktop UI impact.",
       "depends_on": "none",
       "risks": "none",
       "workstream": "N/A"

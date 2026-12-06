@@ -6,7 +6,6 @@ use rune::{El, GrowthSpec, ScrollSpec, col, el, row, text};
 
 use crate::TimelineHost;
 use crate::compaction::Run;
-use crate::fold::Fold;
 use crate::palette::Pal;
 use crate::style::UI;
 use crate::turns::{self, Block, Entry, Step};
@@ -14,7 +13,7 @@ use crate::turns::{self, Block, Entry, Step};
 pub mod attachments;
 mod delivery;
 mod dividers;
-mod group_hash;
+pub(crate) mod group_hash;
 mod lru;
 pub mod parts;
 mod projection;
@@ -30,6 +29,7 @@ pub use dividers::divider_runs;
 pub use parts::*;
 pub use tail::*;
 pub use projection::{Projection, TurnMeta, poll as projection_poll, rows, wanted as projection_wanted};
+pub(crate) use row_height::note_math_changed;
 
 thread_local! {
     pub static ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -60,11 +60,11 @@ pub struct RowSpec {
 #[derive(Clone, PartialEq)]
 pub enum RowContent {
     /// `top`: the room over its bubble (`prompt_images`), which the row above holds (`rhythm`).
-    User { message: usize, above: bool, below: bool, top: f32, fold: Fold },
+    User { message: usize, above: bool, below: bool, top: f32 },
     /// An undelivered steer: the bubble it becomes once delivered, muted and marked Pending,
     /// under the same row key so delivery keeps it in place.
     /// `pending_key`: what its Pending matches by (`span`), one per run of joined steers.
-    Pending { id: String, pending_key: String, above: bool, below: bool, top: f32, fold: Fold },
+    Pending { id: String, pending_key: String, above: bool, below: bool, top: f32 },
     /// The single right-aligned "Pending" footer sitting in its own row below all undelivered
     /// steers so new steers inserting above push it smoothly downward without ever clipping or
     /// remounting it.
@@ -162,7 +162,8 @@ pub fn turn_of(t: &Transcript, message: usize) -> (usize, usize) {
         let mut c = c.borrow_mut();
         let same = c.0.as_ref().is_some_and(|(s, n, l)| *s == t.session && *n == t.messages.len() && l.as_deref() == last);
         if !same {
-            c.1 = t.messages.iter().enumerate().filter(|(_, m)| matches!(m, Message::User { .. })).map(|(i, _)| i).collect();
+            c.1.clear();
+            c.1.extend(t.messages.iter().enumerate().filter(|(_, m)| matches!(m, Message::User { .. })).map(|(i, _)| i));
             c.0 = Some((t.session.clone(), t.messages.len(), last.map(str::to_owned)));
         }
         (c.1.partition_point(|&i| i < message) + 1, c.1.len())
@@ -233,12 +234,14 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         });
     }
     let latest_copy = t.and_then(|t| parts::latest_copy_message(s, t));
+    let scroll_key = format!("scroll-{id}");
     // Eager construction is the benchmark and regression-test reference.
     if eager && let Some(t) = t {
         stack = stack.virtualize(80.0)
             .children((0..specs.len()).filter_map(|i| specs.get(i)).map(|r| marks.row(&r.key, r.build(s, p, t, &specs, e.word_fade, latest_copy).key(r.key.clone()))));
     } else if t.is_some() {
-        let layout = row_height::layout(s, p, id);
+        let layout = row_height::layout(s, p, &scroll_key);
+        let focus_key = scroll_key.clone();
         let height_id = id.to_owned();
         let (height_marks, height_keys) = (marks.clone(), specs.clone());
         let keys = specs.clone();
@@ -249,6 +252,13 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         // A projection kept from the last build has the keys it had: the list needn't ask each
         // row's again.
         let version = specs.generation;
+        // Skip scanning `0..specs.len()` in `sync_known_heights_checked` on steady-state commits
+        // (composer typing, `plugin:perf` ticks, unchanged warm tab returns) for hosts that expose
+        // a transcript version. Unversioned hosts (e.g. storyboards) omit the stamp and keep
+        // per-commit scanning.
+        let heights_ver = s
+            .transcript_version(&id)
+            .map(|tv| row_height::heights_version(s, &id, tv, &specs, &marks, layout));
         stack = stack.virtual_rows(
             n,
             80.0,
@@ -261,11 +271,22 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 // viewport takes focus then, without scrolling, so the scroll keys keep working
                 // (official `session/timeline/virtualizer.tsx`, opencode#65921), not a control
                 // somewhere else.
-                let (row_el, shape) = s.with_transcript(&id, |t| (
-                    r.build(s, &p, t, &specs, e.word_fade, latest_copy), row_height::shape(s, t, r, layout),
-                )).unwrap_or_else(|| (col(), None));
-                let row_el = if s.timeline_highlighted_row(&id) == Some(r.key.as_str()) { row_el.fill(p.accent.alpha(0.12)).radius(8.0) } else { row_el };
-                marks.row_shaped(&r.key, row_el, shape).focus_return(format!("scroll-{id}"))
+                let highlighted = s.timeline_highlighted_row(&id) == Some(r.key.as_str());
+                s.with_transcript(&id, |t| {
+                    let shape = row_height::shape(s, t, r, layout);
+                    let mark_id = marks.prepare_row(&r.key, shape);
+                    let shell = row_build::RowShell {
+                        highlighted,
+                        marks: &marks,
+                        shaped: shape.is_some(),
+                        mark_id,
+                        focus_key: &focus_key,
+                    };
+                    r.build_with(s, &p, t, &specs, e.word_fade, latest_copy, Some(shell))
+                }).unwrap_or_else(|| {
+                    let row_el = if highlighted { col().fill(p.accent.alpha(0.12)).radius(8.0) } else { col() };
+                    marks.row_shaped(&r.key, row_el, None).focus_return(focus_key.clone())
+                })
             },
         ).virtual_rows_version(version)
             // Desktop mounts the visible rows plus a small overscan (`packages/app/src/
@@ -280,6 +301,9 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
                 let r = height_keys.get(i)?;
                 height_marks.height_for(&r.key, || row_height::shape(s, t, r, layout))
             }).flatten());
+        if let Some(hv) = heights_ver {
+            stack = stack.virtual_row_heights_version(hv);
+        }
     }
     if t.is_none() {
         if let Some(head)=s.partial_output(id) {
@@ -326,7 +350,7 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         None => bottom_fade.end_only(),
     };
     let mut scroll = marks.view(col())
-        .key(format!("scroll-{id}"))
+        .key(scroll_key)
         .grow(1.0)
         .shrink()
         .w_full()
@@ -341,10 +365,10 @@ pub fn timeline<S: TimelineHost>(s: &S, p: &Pal, id: &str, t: Option<&Transcript
         .label_static(opencode_i18n::t!("ui.scrollView.ariaLabel"))
         .no_focus_ring()
         .on_key(S::on_timeline_key)
-        // `sticky top-0 z-30` (`session-identity-header.tsx:54`). It needs no fill of its own:
-        // rows under it clip at its bottom edge, where their fade starts (`below_sticky`), so
-        // the panel's corners and ring show as they do without it.
-        .children(header.map(|h| h.sticky_top(0.0)))
+        // `sticky top-0 z-30` (`session-identity-header.tsx:54`). Callers apply `.sticky_top(0.0)`
+        // inside the header's own `region_with` so its placeholder stays unmodified for Rune's
+        // `same_root_el` flattened-node reuse. Rows under it clip at its bottom edge (`below_sticky`).
+        .children(header)
         // With older messages still to land above, the rows stand at the viewport's end even while
         // they are shorter than it (a restored session's saved last turns in a tall window, a
         // newest page of short messages): where they stay once the rest is above them. Without

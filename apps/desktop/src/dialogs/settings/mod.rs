@@ -63,6 +63,11 @@ fn make_server_entry(
 static ABOUT_OTHERS: AtomicU32 = AtomicU32::new(0);
 static ABOUT_ASKED: std::sync::Once = std::sync::Once::new();
 
+/// Current asynchronously fetched About contributor count (0 before the fetch finishes).
+pub(crate) fn about_others() -> u32 {
+    ABOUT_OTHERS.load(Ordering::Relaxed)
+}
+
 /// The contributors past the 16 credited, as GitHub's contributor list's last page says.
 fn about_other_contributors(s: &App) -> u32 {
     if !crate::headless() && !browser_policy::network_restricted() {
@@ -287,7 +292,7 @@ impl SettingsHost for App {
     }
 
     fn models(&self) -> &[Model] {
-        &self.composer_ext.pickers.models
+        &self.composer_ext.pickers.catalog.models
     }
 
     fn model_visible(&self, model: &Model) -> bool {
@@ -369,7 +374,7 @@ impl SettingsHost for App {
     fn commands_catalog(&self) -> Vec<CommandItem> {
         // Desktop registers the speed command only for a model that has speeds
         // (`composer/commands.tsx`): no row for it while the server offers none.
-        let speeds = self.composer_ext.pickers.models.iter().any(|m| m.speed.is_some());
+        let speeds = self.composer_ext.pickers.catalog.models.iter().any(|m| m.speed.is_some());
         self.catalog()
             .into_iter()
             .filter(|c| speeds || c.id != session_view::pickers::speed::CYCLE_COMMAND)

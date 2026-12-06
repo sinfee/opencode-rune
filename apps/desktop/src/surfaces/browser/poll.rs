@@ -397,7 +397,9 @@ impl App {
             {
                 visible.push((Some(pane), id));
             }
-            if let Some(drawn) = panel_surfaces.get(&(reg.session_id.clone(), key)) {
+            if !panel_surfaces.is_empty()
+                && let Some(drawn) = panel_surfaces.get(&(reg.session_id.clone(), key))
+            {
                 for &id in drawn {
                     if self.workspace_panes.browser.host.tab(id).is_some()
                         && !visible.iter().any(|(_, x)| *x == id)
@@ -436,18 +438,16 @@ impl App {
     /// newly revealed hidden tabs to their pane's latest viewport ahead of `SetVisibleTabs`, and
     /// updates `BrowserHost::set_visible_tabs` (deduplicated; read-only no-op when unchanged).
     pub fn sync_visible_browser_tabs(&mut self) {
+        let _ = self.sync_visible_browser_tabs_inner();
+    }
+
+    fn sync_visible_browser_tabs_inner(&mut self) -> Vec<(Option<SessionPane>, u64)> {
         let hard_hidden = self.window.hidden
             || self.workspace_panes.browser.visibility.window.is_hidden()
             || self.settings_open()
             || self.narrow();
-        let session_id = self.panel_session_id().map(str::to_owned);
         let panes = OpenPanes::from_open(self.side_open(), self.bottom_open());
         let current_with_pane = self.visible_browser_tabs_with_pane();
-        let current: Vec<u64> = current_with_pane.iter().map(|&(_, id)| id).collect();
-        let current_panes: Vec<(SessionPane, u64)> = current_with_pane
-            .iter()
-            .filter_map(|&(pane, id)| pane.map(|p| (p, id)))
-            .collect();
 
         // Keep `pane_viewports` fresh from both currently visible and outgoing visible browser
         // tabs (via interior mutability so no-op polls never dirty `Tracked<BrowserPane>`).
@@ -466,8 +466,9 @@ impl App {
                     }
                 }
             }
-            for &(p, id) in &current_panes {
-                if browser.host.visible_tabs().contains(&id)
+            for &(pane, id) in &current_with_pane {
+                if let Some(p) = pane
+                    && browser.host.visible_tabs().contains(&id)
                     && let Some(vp) = browser.host.tab(id).and_then(browser_pane::BrowserTab::laid_viewport)
                     && vps[pane_index(p)] != Some(vp)
                 {
@@ -480,24 +481,35 @@ impl App {
             }
         }
 
-        // Fast read-only exit: avoid dirtying `Tracked<BrowserPane>` when nothing changed.
+        // Fast read-only exit: avoid dirtying `Tracked<BrowserPane>` or allocating when unchanged.
         {
-            let vis = &self.workspace_panes.browser.visibility;
+            let browser = rune::Tracked::untracked(&self.workspace_panes.browser);
+            let vis = &browser.visibility;
             let side_closing = self.kernel.slots.get(&crate::panels::SIDE).closing.session().is_some();
+            let sid = self.panel_session_id();
             let same_track = matches!(
                 &vis.track,
                 PaneTrack::Observed { session_id: prev_sid, panes: prev_panes, visible: prev_vis, visible_panes: prev_vp }
-                    if *prev_sid == session_id && *prev_panes == panes && *prev_vis == current && *prev_vp == current_panes
+                    if prev_sid.as_deref() == sid
+                        && *prev_panes == panes
+                        && prev_vis.iter().copied().eq(current_with_pane.iter().map(|&(_, id)| id))
+                        && prev_vp.iter().copied().eq(current_with_pane.iter().filter_map(|&(p, id)| p.map(|p| (p, id))))
             );
             if matches!(vis.slide, CloseSlide::Idle)
                 && !side_closing
                 && same_track
-                && self.workspace_panes.browser.host.visible_tabs() == current.as_slice()
+                && browser.host.visible_tabs().iter().copied().eq(current_with_pane.iter().map(|&(_, id)| id))
             {
-                return;
+                return current_with_pane;
             }
         }
 
+        let session_id = self.panel_session_id().map(str::to_owned);
+        let current: Vec<u64> = current_with_pane.iter().map(|&(_, id)| id).collect();
+        let current_panes: Vec<(SessionPane, u64)> = current_with_pane
+            .iter()
+            .filter_map(|&(pane, id)| pane.map(|p| (p, id)))
+            .collect();
         let now = Instant::now();
         let mut effective = current.clone();
         let pane_vps = rune::Tracked::untracked(&self.workspace_panes.browser).visibility.pane_viewports.get();
@@ -548,6 +560,7 @@ impl App {
             }
         }
         self.workspace_panes.browser.host.set_visible_tabs(&effective);
+        current_with_pane
     }
 
     /// Next deadline at which a close-slide visibility grace or hidden-tab freeze timer expires.
@@ -596,7 +609,14 @@ impl App {
             rune::Tracked::touch(&self.workspace_panes.browser);
             changed = true;
         }
-        let fallback_sources = self.workspace_panes.browser.host.drain_unsupported_local_previews();
+        let fallback_sources = if rune::Tracked::untracked(&self.workspace_panes.browser)
+            .host
+            .has_unsupported_local_previews()
+        {
+            self.workspace_panes.browser.host.drain_unsupported_local_previews()
+        } else {
+            Vec::new()
+        };
         for (tab_id, doc) in fallback_sources {
             // Non-agent local HTML clicks on an older engine (`!Ready.preview`) open in the
             // Files code viewer ("show source", never `file://`). Agent tabs stay refused.
@@ -618,8 +638,14 @@ impl App {
         }
         // Prune `session_tabs` and side-panel strip entries for any tab closed by the engine,
         // surfacing a plain-language toast only for fatal proxy/context teardown (never `DropContext`).
-        let engine_closed: Vec<(u64, bool)> =
-            self.workspace_panes.browser.host.drain_closed_tabs().collect();
+        let engine_closed: Vec<(u64, bool)> = if rune::Tracked::untracked(&self.workspace_panes.browser)
+            .host
+            .has_closed_tabs()
+        {
+            self.workspace_panes.browser.host.drain_closed_tabs().collect()
+        } else {
+            Vec::new()
+        };
         for (closed_id, fatal_close) in engine_closed {
             if crate::plugin_host::native::embeds::on_engine_tab_closed(self, closed_id) {
                 changed = true;
@@ -678,27 +704,44 @@ impl App {
                 });
             }
         }
-        // Keep keyboard focus on the routed session's active browser tab when visible.
-        if self.side_open()
-            && !self.window.hidden
-            && !self.workspace_panes.browser.visibility.window.is_hidden()
+        // Keep keyboard focus on the routed session's active browser tab when its pane is open.
+        if !self.window.hidden
+            && !rune::Tracked::untracked(&self.workspace_panes.browser).visibility.window.is_hidden()
             && !self.settings_open()
             && !self.narrow()
+            && (self.side_open() || self.bottom_open())
+            && let Some(sid) = self.panel_session_id()
             && let Some(id) = self.active_browser_tab_id()
-            && self.workspace_panes.browser.host.focused_tab_id() != Some(id)
+            && self
+                .kernel
+                .slots
+                .untracked(&crate::panels::SIDE)
+                .sessions
+                .get(sid)
+                .and_then(|st| {
+                    let act = st.tab_state.tabs.active.as_deref()?;
+                    Some(crate::panels::tabs::session_tab_pane(&st.tab_state.tabs, act))
+                })
+                .is_some_and(|pane| match pane {
+                    SessionPane::Side | SessionPane::Split => self.side_open(),
+                    SessionPane::Bottom => self.bottom_open(),
+                })
+            && {
+                let host = &rune::Tracked::untracked(&self.workspace_panes.browser).host;
+                host.tab(id).is_some() && host.focused_tab_id() != Some(id)
+            }
         {
-            self.workspace_panes.browser.host.focus_tab(id);
-            changed = true;
+            changed |= self.workspace_panes.browser.host.focus_tab(id);
         }
         changed |= self.drain_extension_wake_tabs();
         // Sync the exact visible set across Side, Split, and Bottom panes (deduplicated).
-        self.sync_visible_browser_tabs();
+        let visible_tabs = self.sync_visible_browser_tabs_inner();
         // Wake any visible hibernated tab immediately so returning to a session or switching
         // tabs restores the page seamlessly (skipping offline remote/artifact previews and capping
         // `browser.proxy.required` recovery to one attempt per registered proxy endpoint).
         let active_id = self.active_browser_tab_id();
         let mut to_wake: Vec<(u64, Option<String>)> = Vec::new();
-        for id in self.visible_browser_tabs() {
+        for (_, id) in visible_tabs {
             let Some(t) = self.workspace_panes.browser.host.tab(id) else { continue };
             if !t.residency().is_hibernated() || !self.preview_server_ready_for_wake(id) {
                 continue;

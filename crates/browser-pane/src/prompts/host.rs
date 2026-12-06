@@ -251,14 +251,29 @@ impl crate::BrowserHost {
         Some(url)
     }
 
+    /// True when at least one Copy image result is queued for the host clipboard.
+    pub fn has_copied_images(&self) -> bool {
+        !self.copied_images.is_empty()
+    }
+
     /// The person's Copy image results (`Ok(png_b64)` or `Err(reason)`), for the app's clipboard.
     pub fn drain_copied_images(&mut self) -> impl Iterator<Item = Result<String, String>> + '_ {
         self.copied_images.drain(..)
     }
 
+    /// True when at least one host-bridged text copy/cut result is queued.
+    pub fn has_copied_texts(&self) -> bool {
+        !self.copied_texts.is_empty()
+    }
+
     /// Host-bridged text copy/cut results from the engine, for the app's clipboard (#1308).
     pub fn drain_copied_texts(&mut self) -> impl Iterator<Item = String> + '_ {
         self.copied_texts.drain(..)
+    }
+
+    /// True when at least one download-only tab close notification is queued.
+    pub fn has_download_only_tabs(&self) -> bool {
+        !self.download_only_tabs.is_empty()
     }
 
     /// Tabs whose first navigation became the person's download and has its place.
@@ -280,6 +295,20 @@ impl crate::BrowserHost {
 
     pub fn drain_app_links(&mut self) -> impl Iterator<Item = (u64, String)> + '_ {
         self.app_links.drain(..)
+    }
+
+    /// Earliest prompt or deferred-cursor deadline across all tabs without taking `&mut self`.
+    pub fn next_prompt_wake(&self) -> Option<Instant> {
+        let prompt_next = self.tabs.iter().filter_map(|t| t.prompts.wake_at()).min();
+        let cursor_next = self.tabs.iter().filter_map(|t| t.scroll_cursor.wake_at()).min();
+        prompt_next.into_iter().chain(cursor_next).min()
+    }
+
+    /// Whether `tick_prompts(now)` would mutate any tab's prompt or scroll-cursor state.
+    pub fn needs_prompt_tick(&self, now: Instant) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.prompts.wake_at().is_some_and(|at| now >= at) || t.scroll_cursor.needs_tick(now))
     }
 
     /// Arms guarded prompt buttons and expires timed-out agent permission prompts.
@@ -312,10 +341,7 @@ impl crate::BrowserHost {
                 changed = true;
             }
         }
-        let prompt_next = self.tabs.iter().filter_map(|t| t.prompts.wake_at()).min();
-        let cursor_next = self.tabs.iter().filter_map(|t| t.scroll_cursor.wake_at()).min();
-        let next = prompt_next.into_iter().chain(cursor_next).min();
-        (changed, next)
+        (changed, self.next_prompt_wake())
     }
 
     /// Clears open dialogs/permissions/auth/pop-ups across tabs on engine disconnect/crash so

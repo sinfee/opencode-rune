@@ -267,6 +267,8 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::app::MATH)
         .register_slot(&crate::app::FRAMED)
         .register_slot(&crate::app::FIXTURE_SENDS)
+        .register_slot(&crate::app::AGENT_HOVER)
+        .register_slot(&crate::open_story::OPEN_DEMO)
         .register_slot(&crate::session_catalog::CATALOG)
         .register_slot(&crate::session::meta::flags::FLAGS)
         .register_slot(&crate::shell::view::sidebar::recent::HOVERED_HEADER)
@@ -279,6 +281,7 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::key_sequence::SEQUENCE)
         .register_slot(&crate::servers::dialog::DIALOG)
         .register_slot(&crate::shell::memory_reclaim::SWEEP)
+        .register_slot(&crate::shell::tab_hibernate::HIBERNATE)
         .register_slot(&crate::servers::health::HEALTH_WAKE)
         .register_slot(&crate::plugin_host::native::embeds::EMBEDS)
         .register_slot(&crate::plugin_host::aux_windows::AUX_MANAGER)
@@ -306,6 +309,15 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::tabs::navigation_switch::NAV_SWITCH);
     b.register_slot(&crate::view::sidebar::recent_view::RECENT_VIEW);
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
+    b.register_slot(&crate::shell::perf::PERF);
+    b.add_visibility("perf.visibility", |s, shown, _tx| {
+        if !shown {
+            crate::shell::perf::on_visibility_hidden(s);
+        }
+    });
+    b.add_close("perf.closing", |s| {
+        crate::shell::perf::on_close(s);
+    });
     b.add_visibility("status_toast.visibility", |s, shown, tx| {
         crate::status_toast::visibility(s, shown, tx);
     });
@@ -612,7 +624,9 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         }
         crate::windows::reopen::poll(s);
         crate::windows::reopen::poll_asked(s);
-        s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
+        if s.kernel.slots.untracked(&crate::prompt_history::PROMPTS).needs_hydrate() {
+            s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
+        }
         s.poll_window();
         s.poll_taskbar();
         crate::jump_list::poll(s);
@@ -625,4 +639,6 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         false
     })
     .after("restore.persist");
+    b.schedule(stage::PERSIST_FLUSH, "tab_hibernate.poll", crate::shell::tab_hibernate::poll)
+        .after("windows.persist");
 }

@@ -102,9 +102,10 @@ pub fn is_stop_shortcut_tx(ev: &KeyEvent, tx: &Tx) -> bool {
     crate::keymap::Bind::Stop.matches_tx(ev, tx)
 }
 
-/// Ghost toolbar button shared by Desktop's agent/model/effort pickers.
+/// Ghost toolbar button shared by Desktop's agent/model/effort pickers (`button-v2` 13/20,
+/// `packages/ui/src/actions/button/button.css:17-18`, so `truncate_fade` keeps descenders clear).
 pub fn ghost(p: &Pal, key: &str, label: &str, chevron: bool, color: Color) -> El {
-    ghost_with(p, key, text(label.to_owned()).font(UI).color(color).truncate_fade(), chevron, false)
+    ghost_with(p, key, text(label.to_owned()).font(UI.lh(20.0)).color(color).truncate_fade(), chevron, false)
 }
 
 /// [`ghost`] around any label: `button-v2` ghost-muted at size normal (`button.css:41-44,
@@ -137,7 +138,7 @@ pub fn slash(p: &Pal, gap: f32) -> El {
     text("/").font(SLASH).color(p.icon_faint).ml((gap - 0.5).max(0.0) - 0.25).mr((gap - 0.5).max(0.0) - 0.34)
 }
 
-const SLASH: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
+const SLASH: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 
 /// Default `+` attach button at the start of the toolbar (`⌘U`). The pickers start 4 after it
 /// (`ms-1`), the toolbar's 2 pt gap and its own 2.
@@ -248,6 +249,18 @@ pub trait ComposerHost: TimelineHost {
     fn composer_shift_held(&self) -> bool {
         false
     }
+    /// Whether bare Alt/Option is currently held (for `Alt+Click` to `@`-mention an attachment,
+    /// `editor.tsx:990-1018`, `opencode#68157`).
+    fn composer_alt_held(&self) -> bool {
+        false
+    }
+    /// Attachment key (`inline_attachment_key` or `path_attachment_key`) highlighted in the open
+    /// `@` mentions popover, used to highlight that chip and dim the others (`editor.tsx:207`).
+    fn composer_active_attachment(&self) -> Option<String> {
+        None
+    }
+    /// Inserts an inline `@` mention pill for composer attachment `key` (`opencode#68157`).
+    fn composer_mention_attachment(&mut self, _key: &str, _tx: &mut Tx) {}
     fn composer_stop(&mut self, tx: &mut Tx);
 
     fn composer_attachments(&self) -> &[Attachment] {
@@ -260,6 +273,10 @@ pub trait ComposerHost: TimelineHost {
     /// Files pasted from the clipboard (Finder's ⌘C); true when the host attached them.
     fn composer_paste_files(&mut self, _files: &[std::path::PathBuf]) -> bool {
         false
+    }
+    /// Reads the clipboard into the composer (used by the native context-menu Paste item).
+    fn composer_request_paste(&mut self, tx: &mut Tx) {
+        tx.request_paste();
     }
     fn composer_pick_attachment(&mut self, _tx: &mut Tx) {}
 

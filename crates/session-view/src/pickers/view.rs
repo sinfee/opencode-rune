@@ -33,11 +33,15 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
     }
 }
 
-/// A toolbar button's words: `button-v2` sets figures at one width (`button.css:21`), which in
-/// Inter moves some letters too (`Simulated Model` 102.375 against 102.469).
-const BUTTON: rune::TextStyle = UI.features("\"tnum\"");
+/// A toolbar button's words: `button-v2` uses 13/20 (`packages/ui/src/actions/button/button.css:17-18`,
+/// `packages/app/src/composer/editor/editor.tsx:1060` `leading-5`) with tabular figures
+/// (`button.css:21`), which in Inter moves some letters too (`Simulated Model` 102.375 against
+/// 102.469). The 20 pt line box keeps 13 pt Inter descenders (`g/y/p/q/j`, 15.73 pt natural height)
+/// clear of `truncate_fade`'s vertical clip at fractional scales (`1.1×`, `1.25×`) while staying
+/// centred inside the 28 pt button.
+const BUTTON: rune::TextStyle = UI.lh(20.0).features("\"tnum\"");
 /// Badge inside the model trigger (`packages/ui/src/data-display/badge/badge.css`, `opencode#66845`).
-pub const TRIGGER_BADGE: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(11.0).tracking(0.05).features("\"tnum\"");
+pub const TRIGGER_BADGE: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(14.0).tracking(0.05).features("\"tnum\"");
 
 /// Formats a remaining budget for the model trigger (`packages/app/src/usage/format.ts`,
 /// `opencode#66845`): `auto` drops cents on whole amounts; a sliver below a cent reads `<$0.01`.
@@ -55,8 +59,8 @@ fn format_trigger_money(value: f64) -> String {
 /// only when it covers fewer than 3 full-context requests (`danger` when fewer than 1); reached
 /// budgets show no badge.
 pub fn model_trigger_badge<S: PickerHost>(s: &S, model_key: &str) -> Option<(String, bool)> {
-    let pk = s.pickers();
-    let model = pk.models.iter().find(|m| m.key == model_key)?;
+    let cat = &*s.pickers().catalog;
+    let model = cat.models.iter().find(|m| m.key == model_key)?;
     if model.free {
         return Some((opencode_i18n::t!("model.tag.free").into(), false));
     }
@@ -64,8 +68,8 @@ pub fn model_trigger_badge<S: PickerHost>(s: &S, model_key: &str) -> Option<(Str
     if left <= 0.0 {
         return None;
     }
-    let context = pk.limits.get(model_key).copied().unwrap_or(0) as f64;
-    let input_cost = pk.input_costs.get(model_key).copied().unwrap_or(0.0);
+    let context = cat.limits.get(model_key).copied().unwrap_or(0) as f64;
+    let input_cost = cat.input_costs.get(model_key).copied().unwrap_or(0.0);
     let request = (context / 1_000_000.0) * input_cost;
     if left < request {
         Some((opencode_i18n::t!("usage.budget.left", amount = format_trigger_money(left)), true))

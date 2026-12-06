@@ -62,11 +62,11 @@ pub use servers::{
 };
 pub use sources::{Origin, Tier};
 pub use surfaces::{
-    dialog_card, dialog_view_in, draft_composer_after_slots, file_viewer, has_live_settings_section, has_slot,
+    WindowSlotRender, dialog_card, dialog_view_in, draft_composer_after_slots, file_viewer, has_live_settings_section, has_running_slot, has_slot,
     home_main_slots, message_footer_slots, message_footer_version, message_menu_slots, pill_views, popover_view,
     settings_page, settings_page_actions, settings_page_icon, settings_page_ids, settings_page_key,
-    settings_page_title, settings_pages, sidebar_header_slots, sidebar_items, sidebar_section_slots, slot, slot_with, titlebar_items,
-    window_overlay_slots,
+    settings_page_title, settings_pages, sidebar_header_slots, sidebar_items, sidebar_section_slots, slot_with, titlebar_items,
+    window_overlay_slots, window_slot,
 };
 pub use trust::dialog as trust_dialog;
 pub use ui::view::settings_section;
@@ -86,39 +86,157 @@ pub fn epoch() -> u64 {
     EPOCH.get()
 }
 
-/// What every plugin surface shows outside `Tracked`: the epoch, and each plugin's script and
-/// half versions, as the surfaces' own memos key on them (`surfaces::render`). A region showing
-/// plugin surfaces takes it as an input, so a plugin that changed what it draws between polls
-/// builds that region again.
-pub fn surfaces_version(app: &App) -> u64 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceScope {
+    Panels,
+    Titlebar,
+    Sidebar,
+    Session,
+    Header,
+    Composer,
+}
+
+fn plugin_in_scope(c: &plugin::Contribs, scope: SurfaceScope) -> bool {
+    use opencode_plugin_spec::{MenuName, SlotName};
+    match scope {
+        SurfaceScope::Panels => {
+            !c.panels.is_empty()
+                || !c.file_viewers.is_empty()
+                || c.menu_items.iter().any(|m| m.spec.menu == MenuName::SessionPanel)
+                || c.slots.iter().any(|s| {
+                    matches!(s.spec.at, SlotName::SessionPanelEnd | SlotName::SessionPanelNew | SlotName::SessionPanelNewList)
+                })
+        }
+        SurfaceScope::Titlebar => !c.titlebar_items.is_empty(),
+        SurfaceScope::Sidebar => {
+            !c.titlebar_items.is_empty()
+                || c.slots.iter().any(|s| matches!(s.spec.at, SlotName::SidebarHeader | SlotName::SidebarSection))
+        }
+        // Keep `SessionHeader` here while `shell/view/session.rs` builds `header(...)` inside
+        // `timeline-fade`'s `region_with`.
+        SurfaceScope::Session => {
+            !c.code_blocks.is_empty()
+                || !c.code_block_actions.is_empty()
+                || c.slots.iter().any(|s| matches!(s.spec.at, SlotName::SessionHeader | SlotName::SessionMessageFooter))
+        }
+        SurfaceScope::Header => c.slots.iter().any(|s| s.spec.at == SlotName::SessionHeader),
+        SurfaceScope::Composer => !c.composer_pills.is_empty() || c.commands.iter().any(|cmd| cmd.spec.slash.is_some()),
+    }
+}
+
+fn surface_key_in_scope(key: &str, scope: SurfaceScope) -> bool {
+    match scope {
+        SurfaceScope::Panels => {
+            key.starts_with("panel:") || key.starts_with("label:") || key.starts_with("file:") || key.starts_with("slot:session.panel.")
+        }
+        SurfaceScope::Titlebar => false,
+        SurfaceScope::Sidebar => key.starts_with("slot:sidebar."),
+        SurfaceScope::Session => {
+            key.starts_with("slot:session.header:") || key.starts_with("slot:session.message.footer:") || key.starts_with("code:")
+        }
+        SurfaceScope::Header => key.starts_with("slot:session.header:"),
+        SurfaceScope::Composer => key.starts_with("pill:"),
+    }
+}
+
+fn surfaces_version_for(app: &App, scope: SurfaceScope, include_titlebar_hover: bool) -> u64 {
     use std::hash::{Hash, Hasher};
+    let plugins = rune::Tracked::untracked(&app.plugins);
     let mut h = std::hash::DefaultHasher::new();
     epoch().hash(&mut h);
-    crate::files::view::tree_width_generation().hash(&mut h);
-    crate::updater::revision(app).hash(&mut h);
-    app.plugins.titlebar_hover.hash(&mut h);
-    app.plugins.titlebar_drops.hash(&mut h);
-    app.plugins.titlebar_focus.hash(&mut h);
     (*app.appearance_state.reduced_motion).hash(&mut h);
-    let (mut reads_timeline_active, mut reads_composer_focus) = (false, false);
-    for p in app.plugins.list.iter() {
-        p.half.surface_version(p.script()).hash(&mut h);
-        if !(reads_timeline_active && reads_composer_focus) {
-            for deps in p.half.reads.borrow().values() {
-                reads_timeline_active |= deps.contains(&cx::Dep::TimelineActive);
-                reads_composer_focus |= deps.contains(&cx::Dep::ComposerFocus);
+    if scope == SurfaceScope::Panels {
+        crate::files::view::tree_width_generation().hash(&mut h);
+    }
+    if include_titlebar_hover {
+        (&plugins.titlebar_hover, &plugins.titlebar_drops, &plugins.titlebar_focus).hash(&mut h);
+    }
+    let active_sid = app.active_session_id();
+    let shown_sid = active_sid.and_then(|id| app.displayed_session(id));
+    let panel_sid = (scope == SurfaceScope::Panels).then(|| active_sid.map(|id| app.panel_root(id))).flatten();
+    let shown_panel_sid = (scope == SurfaceScope::Panels)
+        .then(|| shown_sid.filter(|&id| Some(id) != active_sid).map(|id| app.panel_root(id)))
+        .flatten();
+    let mut has_titlebar = false;
+    // Deduplicate repeated unit/session deps and defer `SideWidth` / `Sidebar` past all borrow guards
+    // (`contribs`, `reads`, `panel_answers`, `panel_listed`, `titlebar_answers`): both can call
+    // `app.side_width` -> `panels::wide` -> `panels::answer` (`borrow_mut()`s `panel_answers`).
+    let mut dedup = panels::DepDeduper::new([active_sid, shown_sid, panel_sid, shown_panel_sid]);
+    for p in plugins.list.iter() {
+        let c = p.half.contribs.borrow();
+        if !plugin_in_scope(&c, scope) {
+            continue;
+        }
+        has_titlebar |= !c.titlebar_items.is_empty();
+        (p.half.id.as_ref(), p.life.listed(), p.half.surface_version(p.script())).hash(&mut h);
+        for (key, deps) in p.half.reads.borrow().iter() {
+            if !surface_key_in_scope(key, scope) {
+                continue;
+            }
+            if let Some(active) = active_sid
+                && let Some(sid) = feature::surface_key_session(key, &c)
+                && sid != active
+                && Some(sid) != shown_sid
+                && Some(sid) != panel_sid
+                && Some(sid) != shown_panel_sid
+            {
+                continue;
+            }
+            for dep in deps {
+                dedup.hash_dep(app, plugins, dep, &mut h);
             }
         }
     }
-    if reads_timeline_active {
-        services::timeline::active_anchor_stamp(app).hash(&mut h);
+    if scope == SurfaceScope::Panels {
+        panels::hash_cached_deps(app, plugins, &mut dedup, &mut h);
     }
-    if reads_composer_focus {
-        let edit = &*app.composer;
-        (app.has_composer(), app.settings_open(), edit.focused, edit.is_composing()).hash(&mut h);
+    if matches!(scope, SurfaceScope::Titlebar | SurfaceScope::Sidebar) && has_titlebar {
+        let answers = plugins.titlebar_answers.borrow();
+        if answers.is_empty() {
+            crate::updater::revision_untracked(app).hash(&mut h);
+        } else {
+            for (_, entry) in answers.iter() {
+                for dep in &entry.deps {
+                    dedup.hash_dep(app, plugins, dep, &mut h);
+                }
+            }
+        }
     }
+    dedup.flush_deferred(app, plugins, &mut h);
     h.finish()
 }
+
+/// Scoped plugin surface version for side/bottom panels (`PanelsHost::plugin_surfaces_version`):
+/// includes `tree_width_generation()` and panel/viewer plugins, excludes titlebar hover/focus.
+pub fn surfaces_version(app: &App) -> u64 {
+    surfaces_version_for(app, SurfaceScope::Panels, false)
+}
+
+/// Scoped plugin surface version for the horizontal window titlebar region.
+pub fn titlebar_surfaces_version(app: &App, include_hover: bool) -> u64 {
+    surfaces_version_for(app, SurfaceScope::Titlebar, include_hover)
+}
+
+/// Scoped plugin surface version for the left navigation sidebar regions.
+pub fn sidebar_surfaces_version(app: &App, include_hover: bool) -> u64 {
+    surfaces_version_for(app, SurfaceScope::Sidebar, include_hover)
+}
+
+/// Scoped plugin surface version for the session timeline region (`timeline-fade`).
+pub fn session_surfaces_version(app: &App) -> u64 {
+    surfaces_version_for(app, SurfaceScope::Session, false)
+}
+
+/// Scoped plugin surface version for the session identity header region (`session-header`).
+pub fn header_surfaces_version(app: &App) -> u64 {
+    surfaces_version_for(app, SurfaceScope::Header, false)
+}
+
+/// Scoped plugin surface version for the composer dock region (`composer-dock`).
+pub fn composer_surfaces_version(app: &App) -> u64 {
+    surfaces_version_for(app, SurfaceScope::Composer, false)
+}
+
 
 /// One plugin in this window.
 pub struct Plugin {
@@ -214,7 +332,7 @@ pub struct PluginHost {
     disabled: BTreeSet<String>,
     /// Plugins from outside the app the user OKed: plugin id → the SHA-256 of their files.
     trusted: BTreeMap<String, String>,
-    shared: bridge::shared::Shared,
+    pub(crate) shared: bridge::shared::Shared,
     /// Contributed servers whose health check is on its way.
     checking: HashSet<String>,
     /// The window's page visits, for server covers' one sign-in offer per visit.
@@ -257,9 +375,17 @@ pub struct PluginHost {
     /// Per-window memo cache for reactive command flags (`cx::answer`).
     pub(crate) command_answers: RefCell<HashMap<String, cx::Answer>>,
     /// Per-window memo cache for panel listing callbacks (`panels::answer`).
-    pub(crate) panel_answers: RefCell<HashMap<String, panels::AnswerEntry>>,
+    pub(crate) panel_answers: RefCell<HashMap<panels::AnswerKey, panels::AnswerEntry>>,
     /// Per-window memo cache for instance panel tab lists (`panels::listed`).
-    pub(crate) panel_listed: RefCell<HashMap<(String, String, String), panels::Listed>>,
+    pub(crate) panel_listed: RefCell<HashMap<panels::ListedKey, panels::Listed>>,
+    /// Per-window memo cache for `AddTitlebarItem` `show()` answers (`surfaces::titlebar_pills`).
+    pub(crate) titlebar_answers: RefCell<surfaces::TitlebarAnswerCache>,
+    /// Fingerprint of listed titlebar-item plugins and VM ids, used to prune stale cache entries.
+    pub(crate) titlebar_vms: Cell<u64>,
+    /// Per-window memo cache for `AddComposerPill` `show()` answers (`surfaces::pill_views`).
+    pub(crate) pill_answers: RefCell<surfaces::PillAnswerCache>,
+    /// Fingerprint of listed composer-pill plugins and VM ids, used to prune stale cache entries.
+    pub(crate) pill_vms: Cell<u64>,
     /// Per-window cache of each session's last step with token usage (`services::session`).
     pub(crate) last_usage: RefCell<HashMap<String, services::CachedUsage>>,
     /// Per-window bulk `Sessions.Changed` / `Dep::Sessions` sweep cache shared across VMs.
@@ -288,6 +414,8 @@ pub struct PluginHost {
     clock: Cell<f64>,
     /// The epoch the registries read off the app's state were last mirrored at.
     synced: Cell<u64>,
+    /// Last `services::store::generation()` observed at the end of `lifecycle::poll`.
+    last_store_gen: Cell<u64>,
     /// `--plugin-metrics`: each plugin's (VM calls, renders) and the surfaces' (hits, misses) at the mark.
     baseline: RefCell<Vec<(String, (u64, u64))>>,
     mark_hits: Cell<(u64, u64)>,

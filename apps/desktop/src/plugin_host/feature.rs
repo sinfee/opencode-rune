@@ -71,8 +71,191 @@ pub fn workspace_removed(server: &str, directory: &str) {
     if !directory.is_empty() { services::app_meta::push_workspace_removed(server.to_owned(), directory.to_owned()); bump(); }
 }
 
+fn strip_contrib_id<'a, 'b>(rest: &'a str, ids: impl Iterator<Item = &'b str>) -> Option<&'a str> {
+    let mut best: Option<&'a str> = None;
+    for id in ids {
+        if let Some(after) = rest.strip_prefix(id).and_then(|r| r.strip_prefix(':'))
+            && best.is_none_or(|b| after.len() < b.len())
+        {
+            best = Some(after);
+        }
+    }
+    best
+}
+
+/// Extracts the non-empty owning session ID from a session-scoped plugin surface key, matching
+/// the longest registered contribution ID so `:` inside a `spec.id` or trailing instance/path
+/// (such as Windows drive letters) never mis-parses the session segment. Returns `None` for
+/// global surfaces, empty session IDs, or unrecognized keys so callers keep/hash them conservatively.
+pub(crate) fn surface_key_session<'a>(
+    key: &'a str,
+    contribs: &crate::plugin_host::plugin::Contribs,
+) -> Option<&'a str> {
+    let after = if let Some(rest) = key.strip_prefix("panel:").or_else(|| key.strip_prefix("label:")) {
+        strip_contrib_id(rest, contribs.panels.iter().map(|p| p.spec.id.as_str()))?
+    } else if let Some(rest) = key.strip_prefix("file:") {
+        strip_contrib_id(rest, contribs.file_viewers.iter().map(|f| f.spec.id.as_str()))?
+    } else if let Some(rest) = key.strip_prefix("code:") {
+        strip_contrib_id(rest, contribs.code_blocks.iter().map(|c| c.spec.id.as_str()))?
+    } else if let Some(rest) = key.strip_prefix("slot:") {
+        let (slot_name, tail) = rest.split_once(':')?;
+        if !slot_name.starts_with("session.") {
+            return None;
+        }
+        let after = strip_contrib_id(
+            tail,
+            contribs
+                .slots
+                .iter()
+                .filter(|s| s.spec.at.as_str() == slot_name)
+                .map(|s| s.spec.id.as_str()),
+        )?;
+        let sid = match slot_name {
+            "session.header" | "session.location.menu" | "session.panel.end" => after,
+            "session.panel.new"
+            | "session.panel.new.list"
+            | "session.message.footer"
+            | "session.message.menu" => after.split(':').next()?,
+            _ => return None,
+        };
+        return (!sid.is_empty()).then_some(sid);
+    } else {
+        return None;
+    };
+    let sid = after.split(':').next()?;
+    (!sid.is_empty()).then_some(sid)
+}
+
+/// Maximum memoized `panels::answer` entries retained after session and live-plugin pruning.
+const MAX_PANEL_ANSWERS: usize = 512;
+/// Maximum memoized `cx::answer` command flag entries retained after live-command pruning.
+const MAX_COMMAND_ANSWERS: usize = 512;
+
+fn keep_panel_answer(key: &crate::plugin_host::panels::AnswerKey, plugins: &[crate::plugin_host::Plugin], keep: &dyn Fn(&str) -> bool) -> bool {
+    plugins.iter().any(|p| {
+        p.adopted_script().is_some()
+            && key.plugin() == &*p.half.id
+            && crate::plugin_host::panels::answer_key_session(key.key()).is_none_or(keep)
+    })
+}
+
 /// Kernel feature registration for the PsychoScript (JS) plugin host's overlays and idle memory/dormancy rest hook.
 pub struct PluginHostFeature;
+
+impl PluginHostFeature {
+    /// Runs one bounded incremental `Session::gc_step()` on a single running PsychoScript VM for
+    /// the active 30-second sweep, keeping full stop-the-world collection strictly on `App::on_rest`.
+    pub(crate) fn step_active_gc(s: &mut App) -> bool {
+        memory::collect_garbage_one(s)
+    }
+
+    /// Lightweight, non-STW plugin cache pruning shared by the 30-second active sweep
+    /// (`full_rest == false`) and full idle rest (`full_rest == true`). Only `full_rest` trims
+    /// source-keyed plugin images or wipes `> 256` `slot:session.message.*` surface entries;
+    /// full all-VM JS GC, VM dormancy, and `session_sweep` clearing remain in `plugin_host.rest`
+    /// (active sweeps step one VM per tick via `Self::step_active_gc`). Returns `true` when any
+    /// memo, resource, or surface entry was evicted.
+    pub(crate) fn prune_caches(s: &mut App, keep: &dyn Fn(&str) -> bool, full_rest: bool) -> bool {
+        if !s.popup.is_open() {
+            crate::popup::context::clear_message_menu_snapshot(s);
+        }
+        let plugins = rune::Tracked::untracked(&s.plugins);
+        if full_rest {
+            plugins.shared.images.borrow_mut().rest();
+        }
+        let mut pruned = false;
+        {
+            let mut last_usage = plugins.last_usage.borrow_mut();
+            let before = last_usage.len();
+            last_usage.retain(|id, _| keep(id));
+            pruned |= last_usage.len() != before;
+        }
+        {
+            let mut panel_listed = plugins.panel_listed.borrow_mut();
+            let before = panel_listed.len();
+            panel_listed.retain(|key, _| key.session().is_empty() || keep(key.session()));
+            pruned |= panel_listed.len() != before;
+        }
+        {
+            let mut panel_answers = plugins.panel_answers.borrow_mut();
+            let before = panel_answers.len();
+            if before > 0 {
+                panel_answers.retain(|key, _| keep_panel_answer(key, &plugins.list, keep));
+                if panel_answers.len() > MAX_PANEL_ANSWERS {
+                    panel_answers.clear();
+                }
+                pruned |= panel_answers.len() != before;
+            }
+        }
+        {
+            let mut command_answers = plugins.command_answers.borrow_mut();
+            let before = command_answers.len();
+            if before > 0 {
+                let mut live_cmds = std::collections::HashSet::new();
+                for p in &plugins.list {
+                    if p.adopted_script().is_some() {
+                        for c in &p.half.contribs.borrow().commands {
+                            live_cmds.insert(c.key);
+                        }
+                    }
+                }
+                command_answers.retain(|key, _| match key.strip_prefix("command:").and_then(|r| r.rsplit_once(':')) {
+                    Some((cmd_key, _)) => live_cmds.contains(cmd_key),
+                    None => true,
+                });
+                if command_answers.len() > MAX_COMMAND_ANSWERS {
+                    command_answers.clear();
+                }
+                pruned |= command_answers.len() != before;
+            }
+        }
+        for p in plugins.list.iter() {
+            let mut resources = p.half.resources.borrow_mut();
+            let res_before = resources.len();
+            resources.retain(|key, _| {
+                let path = key.split_once('\n').map_or(key.as_str(), |(_, p)| p);
+                match path.strip_prefix("/api/session/").and_then(|r| r.split(['/', '?']).next()) {
+                    Some(sid) if !sid.is_empty() && !matches!(sid, "active" | "status") => keep(sid),
+                    _ => true,
+                }
+            });
+            pruned |= resources.len() != res_before;
+            drop(resources);
+            let contribs = p.half.contribs.borrow();
+            let keep_surface = |key: &str| surface_key_session(key, &contribs).is_none_or(keep);
+            let mut reads = p.half.reads.borrow_mut();
+            let reads_before = reads.len();
+            reads.retain(|key, _| keep_surface(key));
+            if full_rest && reads.len() > 256 {
+                reads.retain(|key, _| !key.starts_with("slot:session.message."));
+            }
+            if reads.len() != reads_before {
+                pruned = true;
+                crate::plugin_host::services::timeline::invalidate_reader_cache();
+            }
+            drop(reads);
+            let mut failed = p.half.failed.borrow_mut();
+            let failed_before = failed.len();
+            failed.retain(|key| keep_surface(key));
+            if full_rest && failed.len() > 256 {
+                failed.retain(|key| !key.starts_with("slot:session.message."));
+            }
+            pruned |= failed.len() != failed_before;
+            drop(failed);
+            let mut empty = p.half.empty.borrow_mut();
+            let before = empty.len();
+            empty.retain(|key| keep_surface(key));
+            if full_rest && empty.len() > 256 {
+                empty.retain(|key| !key.starts_with("slot:session.message."));
+            }
+            if empty.len() != before {
+                pruned = true;
+                p.half.epoch.set(p.half.epoch.get().wrapping_add(1));
+            }
+        }
+        pruned
+    }
+}
 
 impl opencode_kernel::Feature<App> for PluginHostFeature {
     fn id(&self) -> &'static str {
@@ -94,6 +277,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
             .after("panels.poll");
         builder.register_slot(&services::app_meta::WINDOW_VISIBILITY);
         builder.register_slot(&runtime::lifecycle::WINDOW_DISPOSE);
+        builder.register_slot(&memory::GC_CURSOR);
         builder.register_slot(&services::timeline::TIMELINE_NAV);
         builder.register_slot(&ui::virtual_list::VIRTUAL_LIST_SCROLL);
         builder.register_slot(&services::composer_state::COMPOSER_GHOST);
@@ -190,56 +374,13 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                 .above("plugin.tooltip"),
         );
         builder.add_rest("plugin_host.rest", |s, keep| {
-            if !s.popup.is_open() {
-                crate::popup::context::clear_message_menu_snapshot(s);
-            }
-            s.plugins.shared.images.borrow_mut().rest();
-            s.plugins.session_sweep.borrow_mut().clear();
-            s.plugins.last_usage.borrow_mut().retain(|id, _| keep(id));
-            s.plugins.panel_listed.borrow_mut().retain(|(_, _, sid), _| sid.is_empty() || keep(sid));
-            for p in s.plugins.list.iter() {
-                p.half.resources.borrow_mut().retain(|key, _| {
-                    let path = key.split_once('\n').map_or(key.as_str(), |(_, p)| p);
-                    match path.strip_prefix("/api/session/").and_then(|r| r.split(['/', '?']).next()) {
-                        Some(sid) if !sid.is_empty() && !matches!(sid, "active" | "status") => keep(sid),
-                        _ => true,
-                    }
-                });
-                let keep_surface = |key: &str| {
-                    if key.starts_with("slot:session.")
-                        && let Some(sid) = key.split(':').nth(3)
-                        && !sid.is_empty()
-                    {
-                        return keep(sid);
-                    }
-                    true
-                };
-                let mut reads = p.half.reads.borrow_mut();
-                reads.retain(|key, _| keep_surface(key));
-                if reads.len() > 256 {
-                    reads.retain(|key, _| !key.starts_with("slot:session.message."));
-                }
-                drop(reads);
-                let mut failed = p.half.failed.borrow_mut();
-                failed.retain(|key| keep_surface(key));
-                if failed.len() > 256 {
-                    failed.retain(|key| !key.starts_with("slot:session.message."));
-                }
-                drop(failed);
-                let mut empty = p.half.empty.borrow_mut();
-                let before = empty.len();
-                empty.retain(|key| keep_surface(key));
-                if empty.len() > 256 {
-                    empty.retain(|key| !key.starts_with("slot:session.message."));
-                }
-                if empty.len() != before {
-                    p.half.epoch.set(p.half.epoch.get() + 1);
-                }
-            }
+            let _ = Self::prune_caches(s, keep, true);
+            rune::Tracked::untracked(&s.plugins).session_sweep.borrow_mut().clear();
             if s.tabs.is_empty() && matches!(&*s.route, crate::Route::Home) {
                 dormant::sleep_unused(s);
             }
             memory::collect_garbage(s);
+            memory::reset_gc_cursor(s);
             #[cfg(feature = "alloc-sites")]
             memory::publish_vms(s);
         });

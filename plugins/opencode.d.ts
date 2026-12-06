@@ -1,4 +1,4 @@
-// OpenCode plugin contract 1.15: TypeScript ambient declarations for Psychoscript JS plugins.
+// OpenCode plugin contract 1.19: TypeScript ambient declarations for Psychoscript JS plugins.
 // Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit.
 // Type-check plugins with `tsc --noEmit -p plugins/tsconfig.json`.
 
@@ -97,7 +97,7 @@ type MenuName = "session.panel" | "server.add" | "server.row" | "session.message
 type MenubarMenu = "app" | "file" | "edit" | "view" | "go" | "window" | "help";
 
 /** A fixed place in the app's shell that a slot fills. */
-type SlotName = "window.bottom" | "session.header" | "session.location.menu" | "session.panel.end" | "session.panel.new" | "session.panel.new.list" | "home.main" | "new-session.composer.after" | "session.message.footer" | "session.message.menu" | "sidebar.section" | "sidebar.header" | "window.overlay";
+type SlotName = "window.bottom" | "window.right" | "session.header" | "session.location.menu" | "session.panel.end" | "session.panel.new" | "session.panel.new.list" | "home.main" | "new-session.composer.after" | "session.message.footer" | "session.message.menu" | "sidebar.section" | "sidebar.header" | "window.overlay";
 
 /** A host settings page a settings page can add a section to. */
 type HostSettingsPage = "general" | "servers";
@@ -302,6 +302,12 @@ type SessionStatus = "idle" | "busy" | "waiting-permission" | "waiting-question"
 
 /** How `Http.FetchAsync` returns the response body. */
 type HttpResponseType = "text" | "bytes";
+
+/** The resolved physical pane. `dock` is an opening preference, never a resolved pane. */
+type ResolvedPanelPane = "side" | "split" | "bottom";
+
+/** Which native GPU vector chart `ui.perfChart` renders from the window's live performance snapshot. */
+type PerfChartKind = "histogram" | "alloc" | "tapeH" | "tapeV" | "stageRing" | "memorySpark" | "memorySparkMini";
 
 // Opaque host types -------------------------------------------------------------------------------
 
@@ -6577,6 +6583,11 @@ interface OpenPanelOptions {
      * @since 1.15
      */
     mode?: OpenPanelMode;
+    /**
+     * Optional physical pane preference when opening a closed panel tab (`side`, `split`, or `bottom`).
+     * @since 1.16
+     */
+    pane?: ResolvedPanelPane;
 }
 
 /** A local link the app routes to a link handler. */
@@ -7377,6 +7388,16 @@ interface PanelProps {
     height: number;
     /** In a narrow window's More drawer, the nested view this panel opened there with `Layout.OpenDrawerView`: its `data`. `null | undefined` while the drawer shows the panel's own view. */
     drawer?: Record<string, any>;
+    /**
+     * The actual native pane for a desktop panel render, after tab placement. Omitted on mobile and in lifecycle callbacks when placement is unknown. Distinct from PanelSpec.pane and PanelProps.placement.
+     * @since 1.16
+     */
+    pane?: ResolvedPanelPane;
+    /**
+     * True when the native pane is currently displaying this panel under its transient compact (tape) size override.
+     * @since 1.16
+     */
+    compact?: boolean;
 }
 
 /** What a panel's `label` render receives. */
@@ -7768,8 +7789,13 @@ interface SlotProps {
     shown?: boolean;
     /** New tab slots: the pane (`side`, `split`, or `bottom`). */
     pane?: string;
-    /** New tab slots: the pane's available width in points. */
+    /** New tab, `window.bottom`, and `window.right` slots: the available width in points. */
     width?: number;
+    /**
+     * `window.bottom` and `window.right` slots: the available height in points.
+     * @since 1.17
+     */
+    height?: number;
     /** New tab slots: incremented when the user explicitly asked for this New tab, so its first field takes focus once. */
     focusToken?: number;
     /**
@@ -9278,6 +9304,464 @@ interface ImageLoadOptions {
     maxSize?: number;
 }
 
+/** Cache hit/miss counts over the window's active observation span. */
+interface PerfCacheCounts {
+    /** Total cache hits. */
+    hits: number;
+    /** Total cache misses. */
+    misses: number;
+    /** Ratio hits / (hits + misses) in [0, 1]. Omitted when hits + misses is 0. */
+    hitRate?: number;
+}
+
+/** Real cache hit/miss counters from Rune (`memo`, `paint`) and host app cache slot 0 (`app`). */
+interface PerfCaches {
+    /** Rolling Rune view-memo cache counts across the 1,000-frame stats window. */
+    memo: PerfCacheCounts;
+    /** Rolling Rune paint-keep cache counts across the 1,000-frame stats window. */
+    paint: PerfCacheCounts;
+    /** Accumulated host app plugin-surface memo cache counts (slot 0). */
+    app: PerfCacheCounts;
+}
+
+/** Window capture commands. */
+type PerfAction = "capture" | "clear";
+
+/** Armed freezes after retaining the first measured drawn frame at or above the work budget. */
+type PerfCapture = "live" | "armed" | "frozen";
+
+/** Synchronous validation and queue admission. A no-op is still a valid command. */
+type PerfControlResult = "queued" | "invalidAction" | "invalidArgument" | "noWindow";
+
+/** Half-open measured-work bin in milliseconds. No enclosing bin object means no samples. */
+interface PerfBin {
+    /** Inclusive lower bound. */
+    lowerMs: number;
+    /** Exclusive upper bound. Omitted only for the open-ended overflow bin. */
+    upperExclusiveMs?: number;
+}
+
+/** Upstream rolling measured-work window. Count, exact threshold verdict, means, max and quantile bins refer to the same window. */
+interface PerfLatency {
+    /** Number of measured drawn frames retained (0–1,000). */
+    count: number;
+    /** Readiness target for this configuration. */
+    minimumSamples: number;
+    /** Inclusive breach threshold in milliseconds. */
+    budgetMs: number;
+    /** Exact number at or above budget. */
+    breaches: number;
+    /** Exact P99.5 verdict, independent of bin rounding. */
+    verdict: "warming" | "calm" | "breach";
+    /** Nearest-rank quantile bin; omitted for an empty window. */
+    p50?: PerfBin;
+    /** Nearest-rank quantile bin; omitted for an empty window. */
+    p95?: PerfBin;
+    /** Nearest-rank quantile bin; omitted for an empty window. */
+    p99?: PerfBin;
+    /** Nearest-rank quantile bin; omitted for an empty window. */
+    p995?: PerfBin;
+    /** Measured-work mean, if any. */
+    meanMs?: number;
+    /** Exact maximum measured work, if any. */
+    maxMs?: number;
+}
+
+/** Classification from the upstream activity tracker. */
+interface PerfActivity {
+    /** Rest means a real lifecycle rest notification; phantomWake is a symptom. */
+    kind: "unknown" | "rest" | "idle" | "active" | "phantomWake";
+    /** Present only for active. */
+    drawnHz?: number;
+    /** Present only for phantomWake. */
+    unchangedHz?: number;
+}
+
+/** Exclusive CPU wall times as measured; never normalized to encoded work. */
+interface PerfStages {
+    /** Sparse map of stable lower-camel stage names to milliseconds. Other includes unknown future stages. Missing known keys within available attribution have zero time. */
+    exclusiveMs: Record<string, number>;
+    /** Upstream StageTimes.group, by stable name: host, view, layout, text, paint, encodeSubmit, pacing, other. */
+    groupMs: Record<string, number>;
+    /** Upstream largest eligible non-root, non-pacing stage; omitted if none. */
+    largestWorkStage?: string;
+}
+
+/** A drawn frame in the plot ring. Optional fields distinguish unavailable input or attribution from a measured zero. */
+interface PerfPoint {
+    /** Unsigned window-local frame sequence in decimal; opaque identity, no JS precision loss. */
+    seq: string;
+    /** Monotonic milliseconds from a common launch origin. */
+    atMs: number;
+    /** Measured update plus encode; never a display interval. */
+    workMs?: number;
+    /** Per-window input to encoding, not input to presentation. */
+    inputToFrameMs?: number;
+    /** Bytes requested on the UI thread during this attributed redraw. */
+    uiAllocBytes?: number;
+    /** Allocation requests for the same interval. */
+    uiAllocRequests?: number;
+    /** Upstream rolling P99.5 when this sample was recorded. */
+    rollingP995?: PerfBin;
+    /** Default upstream exclusive stage groups in milliseconds. Omitted if attribution is unavailable. Plot points do not carry the full per-stage breakdown. */
+    groupMs?: Record<string, number>;
+}
+
+/** A selected frame with individual upstream stage attribution. */
+interface PerfFrameDetail {
+    /** Unsigned window-local frame sequence in decimal; opaque identity, no JS precision loss. */
+    seq: string;
+    /** Monotonic milliseconds from a common launch origin. */
+    atMs: number;
+    /** Measured update plus encode; never a display interval. */
+    workMs?: number;
+    /** Per-window input to encoding, not input to presentation. */
+    inputToFrameMs?: number;
+    /** Bytes requested on the UI thread during this attributed redraw. */
+    uiAllocBytes?: number;
+    /** Allocation requests for the same interval. */
+    uiAllocRequests?: number;
+    /** Upstream rolling P99.5 when this sample was recorded. */
+    rollingP995?: PerfBin;
+    /** Default upstream exclusive stage groups in milliseconds. Omitted if attribution is unavailable. Plot points do not carry the full per-stage breakdown. */
+    groupMs?: Record<string, number>;
+    /** Raw exclusive durations for this selected frame, if attribution was valid. */
+    stages?: PerfStages;
+}
+
+/** A published view of one WindowMonitor. */
+interface PerfWindow {
+    /** Window data publication revision (unchanged on an image decode alone). */
+    revision: number;
+    /** True when demand is visible and capture is live or armed. */
+    observed: boolean;
+    /** Selected capture mode, independently of demand. */
+    capture: PerfCapture;
+    /** Observed activity. */
+    activity: PerfActivity;
+    /** Rolling work statistics. */
+    latency: PerfLatency;
+    /** Plot, oldest first; at most 180. */
+    frames: PerfPoint[];
+    /** Recent threshold crossings, oldest first; at most 16. */
+    recentBreaches: PerfFrameDetail[];
+    /** Worst measured frame in the plot ring, not the 1,000-frame max. */
+    worst?: PerfFrameDetail;
+    /** Upstream held peak, when present. */
+    heldPeak?: PerfFrameDetail;
+    /** Mean over complete attributions in the rolling measured window. */
+    meanStages?: PerfStages;
+    /** Denominator of meanStages. */
+    eligibleStageFrames: number;
+    /** Upstream highest cumulative eligible stage on breaching frames, not necessarily the largest mean stage. */
+    dominantBreachStage?: string;
+    /** Real rolling Rune memo/paint cache counts and accumulated app surface memo counts. */
+    caches: PerfCaches;
+}
+
+/** A process reading stamped at acquisition. Missing counters are omitted; zero is a measured value. */
+interface PerfMemoryPoint {
+    /** Same launch monotonic origin as frame atMs. */
+    atMs: number;
+    /** Current resident set. */
+    residentBytes?: number;
+    /** Peak resident set. */
+    residentPeakBytes?: number;
+    /** Private committed bytes, where reported. */
+    privateCommitBytes?: number;
+    /** Anonymous resident bytes, where reported. */
+    anonymousResidentBytes?: number;
+    /** macOS physical footprint. */
+    footprintBytes?: number;
+    /** macOS peak physical footprint. */
+    footprintPeakBytes?: number;
+    /** Counted allocator's signed live bytes, if installed. */
+    heapLiveBytes?: number;
+}
+
+/** Process-wide measurements as published for this window. A frozen window retains its process selection; other windows continue. */
+interface PerfProcess {
+    /** Revision of the selected process data; independent of window.revision. */
+    revision: number;
+    /** Waiting for the first native sample, sample acquired, or no platform sampler. */
+    status: "waiting" | "available" | "unsupported";
+    /** Oldest first; at most 24. Empty when waiting or unsupported. */
+    samples: PerfMemoryPoint[];
+    /** Signed upstream OLS slope. Omitted without sufficient data. */
+    rssBytesPerSecond?: number;
+    /** Signed before minus after, only for a paired rest measurement. */
+    lastRestRssDropBytes?: number;
+    /** Monotonic milliseconds (same launch origin as samples[].atMs) of the paired rest reclaim event. Omitted when none. */
+    lastRestReclaimAtMs?: number;
+}
+
+/** Separate window and process views. Rendering, chart colors, and UI controls are not measurements. */
+interface PerfSnapshot {
+    /** Current window only. */
+    window: PerfWindow;
+    /** Current process only; never sum across windows. */
+    process: PerfProcess;
+}
+
+/** Grouped exclusive CPU wall times in milliseconds (omitting per-stage `exclusiveMs` maps for compact steady-state polling). */
+interface PerfStageGroups {
+    /**
+     * Upstream StageTimes.group, by stable name: host, view, layout, text, paint, encodeSubmit, pacing, other.
+     * @since 1.19
+     */
+    groupMs: Record<string, number>;
+    /**
+     * Upstream largest eligible non-root, non-pacing stage; omitted if none.
+     * @since 1.19
+     */
+    largestWorkStage?: string;
+}
+
+/** Compact summary of a selected peak frame without per-stage `exclusiveMs` maps. */
+interface PerfFrameSummary {
+    /**
+     * Unsigned window-local frame sequence in decimal; opaque identity, no JS precision loss.
+     * @since 1.19
+     */
+    seq: string;
+    /**
+     * Measured update plus encode in milliseconds.
+     * @since 1.19
+     */
+    workMs?: number;
+    /**
+     * Grouped exclusive stage durations for this frame, if attribution was valid.
+     * @since 1.19
+     */
+    stages?: PerfStageGroups;
+}
+
+/** Compact scalar summary of a published `WindowMonitor` snapshot, omitting `frames[]`, `recentBreaches[]`, and per-stage `exclusiveMs` maps. Pair with `ui.perfChart` for native GPU vector plots. */
+interface PerfWindowSummary {
+    /**
+     * Window data publication revision.
+     * @since 1.19
+     */
+    revision: number;
+    /**
+     * True when demand is visible and capture is live or armed.
+     * @since 1.19
+     */
+    observed: boolean;
+    /**
+     * Selected capture mode, independently of demand.
+     * @since 1.19
+     */
+    capture: PerfCapture;
+    /**
+     * Observed activity.
+     * @since 1.19
+     */
+    activity: PerfActivity;
+    /**
+     * Rolling work statistics.
+     * @since 1.19
+     */
+    latency: PerfLatency;
+    /**
+     * Auto-expanded Y-axis ceiling in milliseconds matching `ui.perfChart` (8, 16, 24, 32, 48, or 64 ms).
+     * @since 1.19
+     */
+    ceilMs: number;
+    /**
+     * True when at least one measured or ring-buffered frame exists.
+     * @since 1.19
+     */
+    hasFrames: boolean;
+    /**
+     * Arithmetic mean of `uiAllocBytes` across attributed frames in the plot ring; omitted when none.
+     * @since 1.19
+     */
+    meanAllocBytes?: number;
+    /**
+     * Most recent finite `inputToFrameMs` in the plot ring; omitted when none.
+     * @since 1.19
+     */
+    latestInputMs?: number;
+    /**
+     * Worst measured frame in the plot ring, not the 1,000-frame max.
+     * @since 1.19
+     */
+    worst?: PerfFrameSummary;
+    /**
+     * Upstream held peak, when present.
+     * @since 1.19
+     */
+    heldPeak?: PerfFrameSummary;
+    /**
+     * Mean grouped stage durations over complete attributions in the rolling measured window.
+     * @since 1.19
+     */
+    meanStages?: PerfStageGroups;
+    /**
+     * Denominator of `meanStages`.
+     * @since 1.19
+     */
+    eligibleStageFrames: number;
+    /**
+     * Upstream highest cumulative eligible stage on breaching frames.
+     * @since 1.19
+     */
+    dominantBreachStage?: string;
+    /**
+     * Real rolling Rune memo/paint cache counts and accumulated app surface memo counts.
+     * @since 1.19
+     */
+    caches: PerfCaches;
+}
+
+/** Compact process-wide memory summary omitting the `samples[]` history array. */
+interface PerfProcessSummary {
+    /**
+     * Revision of the selected process data; independent of `window.revision`.
+     * @since 1.19
+     */
+    revision: number;
+    /**
+     * Waiting for the first native sample, sample acquired, or no platform sampler.
+     * @since 1.19
+     */
+    status: "waiting" | "available" | "unsupported";
+    /**
+     * Most recent acquired process memory sample; omitted when waiting or unsupported.
+     * @since 1.19
+     */
+    latest?: PerfMemoryPoint;
+    /**
+     * Signed upstream OLS slope. Omitted without sufficient data.
+     * @since 1.19
+     */
+    rssBytesPerSecond?: number;
+    /**
+     * Signed before minus after, only for a paired rest measurement.
+     * @since 1.19
+     */
+    lastRestRssDropBytes?: number;
+    /**
+     * Monotonic milliseconds of the paired rest reclaim event. Omitted when none.
+     * @since 1.19
+     */
+    lastRestReclaimAtMs?: number;
+}
+
+/** Compact scalar summary returned by `Diagnostics.PerfSummary()` without history arrays. */
+interface PerfSummary {
+    /**
+     * Current window only.
+     * @since 1.19
+     */
+    window: PerfWindowSummary;
+    /**
+     * Current process only; never sum across windows.
+     * @since 1.19
+     */
+    process: PerfProcessSummary;
+}
+
+/** `ui.perfChart` props. Renders a native GPU vector chart directly from the current window's published `PerfSnapshot`. */
+interface UiPerfChartProps {
+    /** Identity among siblings across renders, and the anchor key for popovers and menus. */
+    key?: string;
+    /** Width. */
+    w?: UiSize;
+    /** Height. */
+    h?: UiSize;
+    /** Minimum width. */
+    minW?: number;
+    /** Minimum height. */
+    minH?: number;
+    /** Maximum width. */
+    maxW?: number;
+    /** Maximum height. */
+    maxH?: number;
+    /** Share of a stack's free space. */
+    grow?: number;
+    /** May shrink below its content size. */
+    shrink?: boolean;
+    /** Padding on every side. */
+    pad?: number;
+    /** Left and right padding. */
+    px?: number;
+    /** Top and bottom padding. */
+    py?: number;
+    /** Top padding. */
+    pt?: number;
+    /** Right padding. */
+    pr?: number;
+    /** Bottom padding. */
+    pb?: number;
+    /** Left padding. */
+    pl?: number;
+    /** Margin on every side. */
+    m?: number;
+    /** Left and right margin. */
+    mx?: number;
+    /** Top and bottom margin. */
+    my?: number;
+    /** Top margin. */
+    mt?: number;
+    /** Right margin. */
+    mr?: number;
+    /** Bottom margin. */
+    mb?: number;
+    /** Left margin. */
+    ml?: number;
+    /** Takes the node out of flow, at these offsets from its parent's edges. */
+    pin?: UiPin;
+    /** 0 to 1. */
+    opacity?: number;
+    /** The accessibility role. */
+    role?: Role;
+    /** The accessible name. */
+    label?: string;
+    /** A tooltip. */
+    help?: string;
+    /** Where the tooltip shows. Defaults to below. */
+    helpSide?: Side;
+    /**
+     * Keeps the tooltip showing while true, whatever the pointer does, as Desktop's `Tooltip forceOpen`: a Copy button's "Copied" for a moment after the press.
+     * @since 1.7
+     */
+    helpOpen?: boolean;
+    /** Which way the subtree reads, as HTML's `dir` does: `ltr` or `rtl` keeps a figure or a path in that order inside a window running the other way, `auto` takes a text's first strong direction (a name). On `ui.field` it is the value's direction, as on an `input`: `auto` starts an Arabic name at the right, `ltr` keeps an address or a host left to right. Defaults to the window's. */
+    dir?: "ltr" | "rtl" | "auto";
+    /**
+     * The pointer's shape over the node and over what is inside it that sets none, by its CSS `cursor` name. Desktop shows the arrow on controls; set this only where its style sheet names another cursor, as the browser's address field does (`text`).
+     * @since 1.10
+     */
+    cursor?: "default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "crosshair" | "cell" | "zoom-in" | "zoom-out";
+    /**
+     * Which chart geometry to paint.
+     * @since 1.19
+     */
+    kind: PerfChartKind;
+    /**
+     * Stage ring attribution source (`"avg"` rolling mean or `"spike"` worst peak). Defaults to `"avg"`; ignored for other kinds.
+     * @since 1.19
+     */
+    stageMode?: "avg" | "spike";
+    /**
+     * Optional Y-axis ceiling in milliseconds for frame charts; defaults to the host's auto-expanded ceiling matching `PerfWindowSummary.ceilMs`.
+     * @since 1.19
+     */
+    ceilMs?: number;
+    /**
+     * Optional donut stroke width in points for `stageRing`. Defaults to 6.5.
+     * @since 1.19
+     */
+    strokeWidth?: number;
+    /**
+     * Optional verified breach culprit stage-group key highlighted in vermilion on `stageRing`.
+     * @since 1.19
+     */
+    culpritKey?: string;
+}
+
 // Services ----------------------------------------------------------------------------------------
 
 /** The sessions the app holds. Both halves: `ctx.GetService("Sessions")`. */
@@ -9555,6 +10039,11 @@ interface LayoutService {
      * @since 1.15
      */
     ResizeSide(width: number): void;
+    /**
+     * Toggles a transient compact (tape) size override for one of the caller plugin's own panels in the routed session without modifying saved panel dimensions or shrinking sibling tabs. Cross-plugin panel keys are ignored.
+     * @since 1.16
+     */
+    SetPanelCompact(panelId: string, compact: boolean): void;
     /**
      * Lists stored panel tab keys (`<plugin>:<tab>`) for the session. Defaults to the routed session.
      * @since 1.15
@@ -10079,7 +10568,7 @@ interface UpdaterService {
     readonly StateChanged: Signal<[UpdaterState | undefined]>;
 }
 
-/** Developer diagnostics. Local and beta builds only, except `Get` of an experiment and `HeapSnapshotAsync`; elsewhere the rest return `null | undefined`. Both halves: `ctx.GetService("Diagnostics")`. */
+/** Process and developer diagnostics. Perf and PerfControl are available on every build channel; they target a window half only. Memory and Metrics remain local/beta tools. Existing methods retain their individual availability. Both halves: `ctx.GetService("Diagnostics")`. */
 interface DiagnosticsService {
     /** The process's memory counters. */
     Memory(): Record<string, any> | null;
@@ -10093,6 +10582,26 @@ interface DiagnosticsService {
     Set(name: string, value: any): void;
     /** Captures heap snapshots in a new folder in the downloads folder: the app's own server's snapshot, where the memory is per process (`memory.json`), and `manifest.json`, written last. `path` is the folder; `error` says why nothing was captured, or which snapshot failed. Every build offers it. Async: returns a Promise (call with `await` from an async handler, task or signal callback). */
     HeapSnapshotAsync(): Promise<SaveResult>;
+    /**
+     * Reads the current window's last published snapshot, with a separate process-memory view. Collection is gated by the host on whether the built-in performance monitor is currently displayed in a visible window's `window.bottom` or `window.right` slot across any route or popped-out Settings window; calling Perf() never starts collection or samples the OS on its own. An app half or missing window returns null. A valid window with no samples returns empty history, not null.
+     * @since 1.16
+     */
+    Perf(): PerfSnapshot | null;
+    /**
+     * For this window only; restricted to built-in plugins (non-built-in plugins receive noWindow). capture requires live, armed or frozen; clear takes no argument and preserves capture mode; extra trailing arguments return invalidArgument. Returns queued for an accepted request (not a completed mutation); invalidAction, invalidArgument or noWindow enqueue nothing. Does not open a panel, start a hidden sampler, reset process history, or change another window.
+     * @since 1.16
+     */
+    PerfControl(action: PerfAction, arg?: PerfCapture): PerfControlResult;
+    /**
+     * Reads a compact scalar summary of the current window's last published performance snapshot, omitting `frames[]`, `recentBreaches[]`, per-stage `exclusiveMs` maps, and `process.samples[]`. Designed for 4 Hz rendering alongside native `ui.perfChart` GPU vector nodes. Shares the exact same gating as `Diagnostics.Perf()`.
+     * @since 1.19
+     */
+    PerfSummary(): PerfSummary | null;
+    /**
+     * Exports this window's rolling performance capture (`rune.perf.v1` JSON) to the downloads folder (or triggers a browser download on web). Restricted to the bundled `perf` window half; rejects headless runs and concurrent exports in the same window. `path` is the saved filename; `error` explains why nothing was written. Async: returns a Promise (call with `await` from an async handler, task or signal callback).
+     * @since 1.18
+     */
+    PerfExportAsync(): Promise<SaveResult>;
 }
 
 /** Display sleep. Both halves: `ctx.GetService("Power")`. */
@@ -10496,7 +11005,7 @@ interface WindowServices {
     readonly Office: OfficeService;
     /** The app's own updates (Desktop's `Updater` IPC). The host checks, downloads and verifies on its own schedule; a plugin draws where it stands and asks for a check or the install. */
     readonly Updater: UpdaterService;
-    /** Developer diagnostics. Local and beta builds only, except `Get` of an experiment and `HeapSnapshotAsync`; elsewhere the rest return `null | undefined`. */
+    /** Process and developer diagnostics. Perf and PerfControl are available on every build channel; they target a window half only. Memory and Metrics remain local/beta tools. Existing methods retain their individual availability. */
     readonly Diagnostics: DiagnosticsService;
     /** Display sleep. */
     readonly Power: PowerService;
@@ -10764,7 +11273,7 @@ interface AppServices {
     readonly Terminal: TerminalService;
     /** The app's own updates (Desktop's `Updater` IPC). The host checks, downloads and verifies on its own schedule; a plugin draws where it stands and asks for a check or the install. */
     readonly Updater: UpdaterService;
-    /** Developer diagnostics. Local and beta builds only, except `Get` of an experiment and `HeapSnapshotAsync`; elsewhere the rest return `null | undefined`. */
+    /** Process and developer diagnostics. Perf and PerfControl are available on every build channel; they target a window half only. Memory and Metrics remain local/beta tools. Existing methods retain their individual availability. */
     readonly Diagnostics: DiagnosticsService;
     /** Display sleep. */
     readonly Power: PowerService;
@@ -11032,6 +11541,11 @@ interface UiLibrary {
      * @since 1.14
      */
     embed(props: UiEmbedProps): UiNode;
+    /**
+     * A GPU vector performance chart painted directly from the current window's published snapshot without JS RGBA buffers or image atlas uploads. Native: the host renders it.
+     * @since 1.19
+     */
+    perfChart(props: UiPerfChartProps): UiNode;
     /** A literal color from `#RRGGBB` or `#RRGGBBAA`. Prefer a semantic token, which follows the theme. */
     hex(color: string): HexColor;
     /** A node for each item, as children to pass on: `build(item, index)`, memoized per item as `view.Memo` is, by its key and version. A render builds again only the items whose version changed. `key` and `version` are field names (`"id"`) or functions of the item. An item's key becomes its node's key, so keep keys unique in the render. Put everything the row draws with, the theme among it, in its version. */
@@ -11215,6 +11729,7 @@ declare namespace JSX {
         officeSheet: UiOfficeSheetProps;
         genUi: UiGenUiProps;
         embed: UiEmbedProps;
+        perfChart: UiPerfChartProps;
     }
 }
 
@@ -11298,6 +11813,7 @@ declare module "@opencode/ui" {
         type GenUiProps = UiGenUiProps;
         type ProgressCircleProps = UiProgressCircleProps;
         type EmbedProps = UiEmbedProps;
+        type PerfChartProps = UiPerfChartProps;
         type Align = UiAlign;
         type Justify = UiJustify;
         type Direction = UiDirection;
@@ -11371,6 +11887,7 @@ declare module "@rune/ui" {
         type GenUiProps = UiGenUiProps;
         type ProgressCircleProps = UiProgressCircleProps;
         type EmbedProps = UiEmbedProps;
+        type PerfChartProps = UiPerfChartProps;
         type Align = UiAlign;
         type Justify = UiJustify;
         type Direction = UiDirection;

@@ -47,21 +47,38 @@ fn from_restore_route(route: RestoreRoute) -> Route {
 }
 
 impl RestoreHost for App {
-    fn restore(&self) -> &Restore {
-        self.kernel.slots.get(&RESTORE)
+    fn restore(&self) -> &Restore { self.kernel.slots.get(&RESTORE) }
+
+    fn restore_mut(&mut self) -> &mut Restore { self.kernel.slots.get_mut(&RESTORE) }
+
+    fn restore_versions(&self) -> Option<RestoreVersions> {
+        let slots = &self.kernel.slots;
+        Some(RestoreVersions {
+            route: rune::Tracked::version(&self.route),
+            tabs: rune::Tracked::version(&self.tabs),
+            home_return: rune::Tracked::version(&self.gestures.home_return_tab),
+            composer: rune::Tracked::version(&self.composer),
+            attach: rune::Tracked::version(self.composer_ext.attach.queue_tracked()),
+            sidebar_open: rune::Tracked::version(&self.sidebar_open),
+            sidebar_w: rune::Tracked::version(&self.sidebar_w),
+            closed: rune::Tracked::version(&self.gestures.closed),
+            project_state: self.project_state.state_version(),
+            side: slots.version(&crate::panels::SIDE),
+            restore: slots.version(&RESTORE),
+            add_menu: slots.version(&crate::add_menu::ADD_MENU),
+            quote: slots.version(&crate::quote::QUOTE),
+            home_state: slots.version(&crate::projects::HOME_STATE),
+            settings_screen: slots.version(&crate::settings::SETTINGS_SCREEN),
+            settings_pages: slots.version(&crate::settings::SETTINGS_PAGES),
+            sessions: rune::Tracked::version(&self.sessions),
+            checkout: self.checkout.version(),
+            launch: rune::Tracked::version(&self.launch),
+            hydrated: slots.untracked(&RESTORE).hydrated(),
+        })
     }
 
-    fn restore_mut(&mut self) -> &mut Restore {
-        self.kernel.slots.get_mut(&RESTORE)
-    }
-
-    fn kept_places(&self) -> &places::Kept {
-        self.kernel.slots.get(&KEPT_PLACES)
-    }
-
-    fn kept_places_mut(&mut self) -> &mut places::Kept {
-        self.kernel.slots.get_mut(&KEPT_PLACES)
-    }
+    fn kept_places(&self) -> &places::Kept { self.kernel.slots.get(&KEPT_PLACES) }
+    fn kept_places_mut(&mut self) -> &mut places::Kept { self.kernel.slots.get_mut(&KEPT_PLACES) }
 
     fn window_id(&self) -> &str {
         &self.window.id
@@ -154,11 +171,7 @@ impl RestoreHost for App {
         self.gestures.closed.drafts_json()
     }
 
-    fn closed_tabs_stamp(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.gestures.closed.hash(&mut h);
-        h.finish()
-    }
+    fn closed_tabs_stamp(&self) -> u64 { rune::Tracked::version(&self.gestures.closed) }
 
     fn composer(&self) -> &TextEdit {
         &self.composer
@@ -313,25 +326,10 @@ impl RestoreHost for App {
         self.project_state.customize.to_json()
     }
 
-    fn sidebar_view_stamp(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.project_state.customize.stamp(&mut h);
-        h.finish()
-    }
-
-    fn restore_sidebar_recent(&mut self, value: &Value) {
-        self.project_state.recent.restore(value);
-    }
-
-    fn sidebar_recent_json(&self) -> Value {
-        self.project_state.recent.to_json()
-    }
-
-    fn sidebar_recent_pins_stamp(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.project_state.recent.pins.hash(&mut h);
-        h.finish()
-    }
+    fn sidebar_view_stamp(&self) -> u64 { self.project_state.state_version() }
+    fn restore_sidebar_recent(&mut self, value: &Value) { self.project_state.recent.restore(value); }
+    fn sidebar_recent_json(&self) -> Value { self.project_state.recent.to_json() }
+    fn sidebar_recent_pins_stamp(&self) -> u64 { self.project_state.state_version() }
 
     fn settings_open(&self) -> bool {
         App::settings_open(self)
@@ -441,6 +439,19 @@ impl RestoreHost for App {
         self.timeline_fx.ends.places(sessions.iter().copied())
     }
 
+    fn places_stamp(&self) -> Option<(u64, u64, u64, u64, bool)> {
+        let ends = rune::Tracked::untracked(&self.timeline_fx.ends);
+        let shown = match rune::Tracked::untracked(&self.route) { Route::Session { id, .. } => Some(id.as_str()), _ => None };
+        let shown_detached = shown.is_some_and(|id| !ends.at_end(id));
+        Some((
+            rune::Tracked::version(&self.route),
+            rune::Tracked::version(&self.tabs),
+            rune::Tracked::version(&self.timeline_fx.ends),
+            rune::Tracked::version(&self.timeline_fx.expanded),
+            shown_detached,
+        ))
+    }
+
     fn timeline_has_row(&self, id: &str, row: &str) -> bool {
         self.transcripts.get(id).is_some_and(|t| session_view::timeline::has_row(self, t, row))
     }
@@ -482,11 +493,15 @@ impl RestoreHost for App {
     fn side_json_where(&self, pred: &dyn Fn(&str) -> bool) -> Value {
         self.kernel.slots.get(&crate::panels::SIDE).to_json_where(pred)
     }
+    fn side_stamp_where(&self, pred: &dyn Fn(&str) -> bool) -> Option<(u64, u64)> {
+        Some(self.kernel.slots.untracked(&crate::panels::SIDE).stamp_hash_where(pred))
+    }
 
-    fn side_stamp(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.kernel.slots.get(&crate::panels::SIDE).stamp_hash(&mut h);
-        h.finish()
+    fn side_stamp(&self) -> u64 { self.kernel.slots.version(&crate::panels::SIDE) }
+    fn side_resizing(&self) -> bool { self.kernel.slots.untracked(&crate::panels::SIDE).is_resizing() }
+    fn take_side_resize_only(&self, is_hot: &dyn Fn(&str) -> bool) -> Option<(u64, u64, bool)> {
+        let (bumps, ok) = self.kernel.slots.untracked(&crate::panels::SIDE).take_resize_only(is_hot);
+        Some((self.kernel.slots.version(&crate::panels::SIDE), bumps, ok))
     }
 
     fn load_persisted_terminals(&mut self, server: &str) {
@@ -654,6 +669,7 @@ impl App {
         crate::launch::saved_list::save(self);
         crate::launch::saved_catalog::save(self);
         crate::launch::saved_gutters::save(self);
+        self.kernel.slots.untracked(&RESTORE).invalidate_cached_stamps();
         save_on_close(self);
     }
 
@@ -665,6 +681,7 @@ impl App {
         crate::launch::saved_list::save(self);
         crate::launch::saved_catalog::save(self);
         crate::launch::saved_gutters::save(self);
+        self.kernel.slots.untracked(&RESTORE).invalidate_cached_stamps();
         save_on_quit(self);
     }
 
@@ -680,11 +697,8 @@ impl App {
         draft_document_of(self, k)
     }
 
-    pub fn poll_restore(&mut self) {
-        if self.window.is_settings() {
-            return;
-        }
-        poll_restore(self);
+    pub fn poll_restore(&mut self, now: bool) {
+        if !self.window.is_settings() { if now { poll_restore_now(self); } else { poll_restore(self); } }
     }
 
     pub(crate) fn composer_holds(&self, key: &str) -> bool {
@@ -765,7 +779,7 @@ impl Feature<App> for RestoreFeature {
         builder
             .schedule(stage::REACT_SHELL, "restore.show_draft", |s, _, _| s.show_draft())
             .after("narrow.poll");
-        builder.schedule(stage::PERSIST_FLUSH, "restore.persist", |s, _, tx| {
+        builder.schedule(stage::PERSIST_FLUSH, "restore.persist", |s, now, tx| {
             if !s.persists() {
                 return false;
             }
@@ -773,7 +787,7 @@ impl Feature<App> for RestoreFeature {
             changed |= s.tell_storage_notice();
             changed |= s.hydrate_restore();
             changed |= crate::crash_notice::poll(s);
-            s.poll_restore();
+            if !s.window.is_settings() { poll_restore_debounced(s, now, tx); }
             s.poll_preview(false);
             changed |= s.poll_copies(tx);
             changed
