@@ -19,7 +19,7 @@ use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
 use crate::style::{DOCK_SIDE, UI};
-use crate::user_parts::mention_pill_style;
+use crate::user_parts::composer_pill_style;
 
 /// The editor's height cap, its padding included (Desktop's `max-h-[180px]`).
 pub const COMPOSER_MAX_H: f32 = 180.0;
@@ -45,12 +45,20 @@ pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, 
         let gate = s.working_state().fades.launch(local);
         tx.launch_gated(from, format!("u-{local}/bubble"), gate);
     } else {
-        // Re-attach follow immediately alongside the instant jump so a same-tick settle cannot
-        // snap back to the old scrolled-up anchor (`interaction.ts:183-199`). The cut is one
-        // instant change, so nothing (the status line's match) flies across it.
-        tx.instant();
+        // Re-attach follow immediately alongside the instant scroll jump so a same-tick settle
+        // cannot snap back to the old scrolled-up anchor (`interaction.ts:183-199`), while keeping
+        // the commit animated so a multi-line composer shrinks smoothly on `SLIDE` and
+        // `Fades::cut` keeps `working-status` from flying across the scroll cut.
         s.ends_mut().set_at_end(session, true);
         tx.scroll_to_bottom_instant(format!("scroll-{session}"));
+        if s.smooth_timeline() && !s.reduced_motion() {
+            s.working_state().fades.cut();
+            tx.animated();
+            tx.motion(opencode_ui::roll::SLIDE);
+            tx.follow_edge();
+        } else {
+            tx.instant();
+        }
     }
 }
 
@@ -65,6 +73,12 @@ pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, fro
         tx.follow_edge();
         let gate = s.working_state().fades.launch(local);
         tx.launch_gated(from, format!("u-{local}/bubble"), gate);
+    } else if s.smooth_timeline() && !s.reduced_motion() {
+        s.working_state().fades.cut();
+        tx.animated();
+        tx.motion(opencode_ui::roll::SLIDE);
+    } else {
+        tx.instant();
     }
 }
 
@@ -706,7 +720,12 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                         .caret(p.text, p.selection).selection_style(p.field_selection)
                                         .spellcheck(s.composer_spellcheck() && !s.composer_shell_mode())
                                         .on_edit(S::composer_edit_mut)
-                                        .pill_style(mention_pill_style(p))
+                                        .pill_style(composer_pill_style(
+                                            p,
+                                            s.composer_edit(),
+                                            s.composer_attachments(),
+                                            s.composer_path_attachments(),
+                                        ))
                                         .on_pill_secondary(S::composer_on_pill_secondary)
                                         .field_menu(field_menu::build::<S>, field_menu::pick::<S>)
                                         .on_input_change(S::composer_on_change)

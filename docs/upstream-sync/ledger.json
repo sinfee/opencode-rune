@@ -1,27 +1,27 @@
 {
-  "generated_at": "2026-12-07",
+  "generated_at": "2026-12-08",
   "upstream_repo": "anomalyco/opencode",
   "upstream_reference_base": "f6e0c2d0833ffe772035f221fed923e1cd5fb408",
-  "upstream_head": "e243abbfa874e25940e4c83e020c4b7d4cf2ada1",
+  "upstream_head": "0d7e0e79a0785551109b3820c2de9dfc0102df7d",
   "upstream_pre_window_base": "3751be8138ebcf33343eb3f3d011b32fc814103c",
   "rune_desktop_repo": "anomalyco/opencode-rune",
-  "rune_desktop_head": "846c5560a5",
-  "post_1114_commit_count": 1429,
-  "post_1114_in_ledger": 477,
-  "post_1114_skipped": 952,
+  "rune_desktop_head": "6ef019f995",
+  "post_1114_commit_count": 1497,
+  "post_1114_in_ledger": 490,
+  "post_1114_skipped": 1007,
   "post_1114_skipped_breakdown": {
-    "test-only": 66,
+    "test-only": 70,
     "ci-bench-deps": 47,
-    "docs-site-data": 137,
-    "tui-only": 49,
-    "cli-acp-only": 65,
-    "server-core-ai-codemode-internal": 588
+    "docs-site-data": 146,
+    "tui-only": 52,
+    "cli-acp-only": 82,
+    "server-core-ai-codemode-internal": 610
   },
   "pre_1114_carryover_rows": 15,
-  "total_ledger_rows": 498,
+  "total_ledger_rows": 511,
   "status_counts": {
-    "have it": 367,
-    "not applicable": 129,
+    "have it": 373,
+    "not applicable": 136,
     "differs on purpose": 1,
     "partly": 1,
     "missing": 0
@@ -13112,6 +13112,404 @@
         "crates/opencode-i18n/locales/official/en.json"
       ],
       "status_evidence": "Ported in #2585 (846c5560a5): removes Model.speed/Speed, deletes crates/session-view/src/pickers/speed.rs, removes Kind::Speed/MenuKind::Speed, speed toolbar trigger, model.speed.cycle command, ModelPrefs speed persistence, timeline speed-switch notice, speed.is_none() filters, sibling-speed effort fallback, and the 6 obsolete speed i18n keys while keeping ComposerPicker::Speed in contract.json for 1.x plugin ABI stability.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-478",
+      "window": "post-1120",
+      "pr": 68641,
+      "sha": "c4caf7724f",
+      "title": "refactor(core): replace per-event Match dispatch and forSession binds",
+      "merged": "2026-12-07",
+      "packages": [
+        "core"
+      ],
+      "main_files": [
+        "packages/core/src/session.ts",
+        "packages/core/src/session/message-updater.ts",
+        "packages/core/src/session/projector.ts",
+        "packages/core/src/session/session.ts"
+      ],
+      "summary": "Replaces per-event Effect Match dispatch with plain switch statements in message-updater/projector and removes per-call forSession wrapper bindings in packages/core/src/session.",
+      "size": "M",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side TypeScript/Effect internal refactor in packages/core/src/session/ only; zero wire-protocol or desktop UI behavior change.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-479",
+      "window": "post-1120",
+      "pr": 68559,
+      "sha": "9d013eacd2",
+      "title": "fix(app): fold the New question UI by clicking its header",
+      "merged": "2026-12-07",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/session/composer/spring-height.tsx",
+        "packages/app/src/session/requests/question-answer-composer.css",
+        "packages/app/src/session/requests/session-question-dock-classic.tsx"
+      ],
+      "summary": "Lets clicking the New question UI header fold and unfold the card, adds a rounded header hover tint that steps back the non-picked active answer highlight, shows an open fold chevron on hover (or keyboard focus when progress dashes exist) and a folded Restore button beside Dismiss, keeps focus on pressed dashes while folded, clamps folded questions to 2 lines, and springs dock height on question switches.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/session-view/src/dock/question/composer_fold.rs",
+        "crates/session-view/src/dock/question/composer.rs",
+        "crates/session-view/src/dock/question/mod.rs",
+        "crates/session-view/src/dock/question/classic.rs"
+      ],
+      "status_evidence": "Ported in #2635 (7e732b4d45): adds header-click fold/unfold (ignoring active text selections and action controls), rounded hover tint stepping back non-picked active option highlights, open fold toggle (hover when single-question, keyboard-focus swap when multi-question), folded Restore button beside Dismiss, 2-line folded clamp and hidden options/footer, preserved dash focus while folded, and docks.morph height spring on tab switches.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-480",
+      "window": "post-1120",
+      "pr": 68842,
+      "sha": "fafbb190e8",
+      "title": "docs(app): bring the dock Lab pages up to date with the New question UI",
+      "merged": "2026-12-07",
+      "packages": [
+        "app",
+        "session-ui"
+      ],
+      "main_files": [
+        "packages/app/src/session/composer/composer-docks.lab.tsx",
+        "packages/session-ui/src/components/dock-prompt.lab.tsx"
+      ],
+      "summary": "Updates the SolidJS dock storybook/Lab pages in packages/app and packages/session-ui to reflect the New question UI.",
+      "size": "S",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Official SolidJS *.lab.tsx storybook documentation pages only; zero production desktop UI changes.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-481",
+      "window": "post-1120",
+      "pr": 68827,
+      "sha": "5f8fe0c4cc",
+      "title": "fix(plugin): keep the error of a rejected Promise OAuth authorize or refresh",
+      "merged": "2026-12-07",
+      "packages": [
+        "plugin",
+        "core"
+      ],
+      "main_files": [
+        "packages/plugin/src/promise/adapter.ts",
+        "packages/core/test/plugin.test.ts"
+      ],
+      "summary": "Replaces Effect.promise with Effect.tryPromise on OAuth authorize and refresh callbacks in packages/plugin/src/promise/adapter.ts so rejected Promises surface as Integration.AuthorizationError instead of defects.",
+      "size": "S",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Server-side TypeScript/Effect plugin SDK adapter only (fromPromise in packages/plugin/src/promise/adapter.ts:504,526-527 + core unit test); Rune desktop has no Effect fromPromise adapter and consumes OAuth via server HTTP APIs. Independently verified against dev f52088d164.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-482",
+      "window": "post-1120",
+      "pr": 68561,
+      "sha": "748b61a0ba",
+      "title": "fix(desktop): keep a custom theme's background through startup",
+      "merged": "2026-12-07",
+      "packages": [
+        "app",
+        "desktop",
+        "ui"
+      ],
+      "main_files": [
+        "packages/app/public/oc-theme-preload.js",
+        "packages/desktop/src/renderer/desktop-app.tsx",
+        "packages/ui/src/theme/context.tsx"
+      ],
+      "summary": "Caches custom theme light/dark background colors in localStorage for oc-theme-preload.js and passes computed documentElement.backgroundColor to Electron api.setBackgroundColor so Electron BrowserWindow startup matches custom themes.",
+      "size": "S",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "[verified-hunks] Electron BrowserWindow / DOM preload script caching only (oc-theme-preload.js, localStorage opencode-theme-bg-{mode}, api.setBackgroundColor); Rune native desktop has no Electron BrowserWindow or HTML preload gap: themes are compiled into the binary and App::new_window loads saved settings.theme synchronously (apply_appearance -> themes::set_active) before painting frame 0. Independently verified against dev 6c22fd901e.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-483",
+      "window": "post-1120",
+      "pr": 67970,
+      "sha": "e970aa86c9",
+      "title": "feat(app): pop settings into a window with mod+shift+comma instead of a button",
+      "merged": "2026-12-07",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/settings/command.tsx",
+        "packages/app/src/settings/navigation.tsx",
+        "packages/app/src/settings/settings.css",
+        "packages/app/src/shell/commands/keymap.ts",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Replaces the Settings header pop-out icon button with the mod+shift+comma shortcut on settings.openWindow, adding shifted-comma (<) physical-key matching and removing the settings.openInNewWindow label.",
+      "size": "S",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/keymap/mod.rs",
+        "apps/desktop/src/dialogs/settings/feature.rs",
+        "apps/desktop/src/shell/input/shortcuts.rs",
+        "features/settings/src/shell.rs",
+        "features/settings/src/host.rs",
+        "apps/desktop/src/dialogs/settings/mod.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "Ported in #2638 (ac3962cc26): adds Bind::SettingsWindow (settings.openWindow, mod+shift+comma) with shifted-comma matching, wires command + shortcuts dispatch, removes settings-pop-out button from desktop and narrow Settings chrome, and removes settings.openInNewWindow from en.json.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-484",
+      "window": "post-1120",
+      "pr": 68413,
+      "sha": "9b7204c48a",
+      "title": "feat(app): show OpenCode Go usage in Settings and add /usage to desktop",
+      "merged": "2026-12-07",
+      "packages": [
+        "app",
+        "tui"
+      ],
+      "main_files": [
+        "packages/app/src/composer/commands.tsx",
+        "packages/app/src/settings/providers/go-usage.tsx",
+        "packages/app/src/settings/providers/providers.tsx",
+        "packages/app/src/usage/go-meter.tsx"
+      ],
+      "summary": "Adds the /usage slash command on usage.view in the desktop composer and renders the OpenCode Go usage meter and popover on the connected opencode-go row in Settings -> Providers.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "plugins/usage/init.js",
+        "crates/opencode-ui/src/go_meter.rs",
+        "crates/session-view/src/pickers/go_meter.rs",
+        "features/settings/src/pages/go_usage.rs",
+        "features/settings/src/pages/providers.rs",
+        "features/settings/src/jobs.rs",
+        "apps/desktop/src/dialogs/settings/feature.rs"
+      ],
+      "status_evidence": "Ported in #2641 (e7899eff49): adds slash: { name: \"usage\" } on usage.view in plugins/usage/init.js, shares GoMeter UI primitives via crates/opencode-ui/src/go_meter.rs, syncs GET /api/experimental/usage/limits on Settings -> Providers (LoadGoUsage), and renders the Go meter trigger and anchored CHROME_POPUP popover on the connected opencode-go row.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-485",
+      "window": "post-1120",
+      "pr": 68891,
+      "sha": "13a3084c37",
+      "title": "feat(app): polish New navigation rows, subagents and the Custom row layout",
+      "merged": "2026-12-07",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/shell/navigation/model.ts",
+        "packages/app/src/shell/navigation/row-layout.ts",
+        "packages/app/src/shell/navigation/view.ts",
+        "packages/app/src/shell/navigation/list.tsx",
+        "packages/app/src/shell/navigation/row.tsx",
+        "packages/app/src/shell/navigation/settings-page.tsx",
+        "packages/app/src/settings/model.tsx",
+        "packages/app/src/runtime/i18n/en.ts"
+      ],
+      "summary": "Adds Line 3 and DEFAULT_CUSTOM_LAYOUT to New navigation row layouts, caps listed subagents to SUBAGENT_LIMIT=3 with View all links while preserving needed/selected subagents, and polishes group avatars, one-line subagent rows, nesting guides/stems, icon-only worktrees, branch/server layout rules, and trailing unread dots.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "features/settings/src/row_layout.rs",
+        "features/settings/src/new_navigation.rs",
+        "apps/desktop/src/shell/navigation/layout_editor.rs",
+        "apps/desktop/src/shell/navigation/model.rs",
+        "apps/desktop/src/shell/navigation/view_model.rs",
+        "apps/desktop/src/shell/navigation/list.rs",
+        "apps/desktop/src/shell/navigation/row.rs",
+        "crates/opencode-i18n/locales/official/en.json"
+      ],
+      "status_evidence": "Ported in #2644 (a4f51eb37c): adds Lane::Line3, Worktree on line2, RowLayout::default_custom(), SUBAGENT_LIMIT=3 filtering with SubagentMore View all rows, tinted group initial avatars, one-line subagents, nesting guides/stems (pinned follow-up in #2648), icon-only Worktree with tooltip, Branch/Server formatting rules, and trailing Unread dot on line 1.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-486",
+      "window": "post-1120",
+      "pr": 68241,
+      "sha": "736eee9256",
+      "title": "feat(app): add a New navigation sidebar playground to the Lab",
+      "merged": "2026-12-07",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/lab/browser.tsx",
+        "packages/app/src/lab/catalog.ts",
+        "packages/app/src/lab/saved-args.ts",
+        "packages/app/src/shell/navigation/navigation-playground.lab.tsx",
+        "packages/app/src/shell/titlebar/sidebar-action.tsx"
+      ],
+      "summary": "Adds an interactive New navigation sidebar playground to the SolidJS Lab and extracts SidebarAction / useSidebarHomeLabel / macTrafficLightsTopClearance out of titlebar.tsx for Lab reuse.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Official SolidJS Lab playground and pure helper extraction from titlebar.tsx with zero production desktop UI behavior change.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-487",
+      "window": "post-1120",
+      "pr": 68460,
+      "sha": "65d023de3a",
+      "title": "feat(app): show subagent provider logos with model and effort tooltips in activity pill",
+      "merged": "2026-12-07",
+      "packages": [
+        "app",
+        "ui"
+      ],
+      "main_files": [
+        "packages/app/src/providers/provider-icon.ts",
+        "packages/app/src/providers/models/provider-group.tsx",
+        "packages/app/src/session/composer/activity-chips.tsx",
+        "packages/app/src/session/composer/activity-chips.css",
+        "packages/app/src/session/composer/region.tsx",
+        "packages/ui/src/overlays/tooltip/tooltip.tsx"
+      ],
+      "summary": "Shows each running subagent's model provider logo (preferring model vendor prefix, falling back to spinner) with a leading-side model and effort tooltip in the activity pill popover, plus a separator before background scripts/shells.",
+      "size": "M",
+      "status": "have it",
+      "rune_files": [
+        "crates/opencode-ui/src/provider_mark.rs",
+        "features/subagents/src/lib.rs",
+        "apps/desktop/src/session/timeline/subagents.rs"
+      ],
+      "status_evidence": "Ported in #2645 (cfe4b0d541): adds provider_mark::icon_for (vendor prefix -> canonical -> bare ID, skipping synthetic), resolves provider_icon on SubagentModel, renders the 16x16 provider logo (falling back to activity ring) with a leading-side model + capitalized effort tooltip in features/subagents/src/lib.rs, and adds a divider before scripts/shells.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-488",
+      "window": "post-1120",
+      "pr": 66209,
+      "sha": "3d7498c78d",
+      "title": "feat(core): store artifacts in their own table",
+      "merged": "2026-12-07",
+      "packages": [
+        "core",
+        "server",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/artifact.ts",
+        "packages/core/src/artifact/sql.ts",
+        "packages/server/src/handlers/artifact.ts",
+        "packages/protocol/src/groups/artifact.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Moves artifact storage from KV into a dedicated SQLite table, adding omitted and source fields to Artifact.Content and ProviderNotFoundError to artifact get/delete endpoints.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side core SQLite migration and protocol/generated TypeScript client types only; Rune desktop has no /api/artifact client consumer.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-489",
+      "window": "post-1120",
+      "pr": 66227,
+      "sha": "6fb0acca79",
+      "title": "feat(core): artifact provider interface",
+      "merged": "2026-12-07",
+      "packages": [
+        "core",
+        "plugin",
+        "schema",
+        "protocol",
+        "client"
+      ],
+      "main_files": [
+        "packages/core/src/artifact.ts",
+        "packages/core/src/tool/plugin/artifact.ts",
+        "packages/plugin/src/effect/artifact.ts",
+        "packages/plugin/src/promise/artifact.ts",
+        "packages/client/src/promise/generated/types.ts"
+      ],
+      "summary": "Introduces the server-side artifact provider interface in packages/core and packages/plugin, adds an artifact provider SQLite migration, and regenerates TypeScript client API types.",
+      "size": "L",
+      "status": "not applicable",
+      "rune_files": [],
+      "status_evidence": "Server-side core/plugin artifact provider interface, SQLite migration, and generated TypeScript client types only; Rune desktop has no /api/artifact client consumer.",
+      "depends_on": "none",
+      "risks": "none",
+      "workstream": "N/A"
+    },
+    {
+      "id": "UP-490",
+      "window": "post-1120",
+      "pr": 68927,
+      "sha": "0d7e0e79a0",
+      "title": "feat(app): New navigation list options, group rail and row layout polish",
+      "merged": "2026-12-07",
+      "packages": [
+        "app"
+      ],
+      "main_files": [
+        "packages/app/src/runtime/i18n/en.ts",
+        "packages/app/src/settings/model.tsx",
+        "packages/app/src/shell/navigation/view-menu.tsx",
+        "packages/app/src/shell/navigation/list.tsx",
+        "packages/app/src/shell/navigation/model.ts",
+        "packages/app/src/shell/navigation/navigation.css",
+        "packages/app/src/shell/navigation/row-layout.ts",
+        "packages/app/src/shell/navigation/row.tsx",
+        "packages/app/src/shell/navigation/layout-editor.tsx",
+        "packages/app/src/shell/navigation/sidebar.tsx",
+        "packages/app/src/shell/navigation/view.ts"
+      ],
+      "summary": "Replaces New navigation's temporary Filter sessions popover with a List options menu (Group by, Row details, Sessions, Show), switches manual group headings to a colored square with a vertical group rail and tighter collapsed-group spacing, adds Worktree icon/name form support, and makes only the selected row title medium weight.",
+      "size": "L",
+      "status": "have it",
+      "rune_files": [
+        "apps/desktop/src/shell/navigation/customize.rs",
+        "apps/desktop/src/shell/navigation/layout_editor.rs",
+        "apps/desktop/src/shell/navigation/list.rs",
+        "apps/desktop/src/shell/navigation/mod.rs",
+        "apps/desktop/src/shell/navigation/model.rs",
+        "apps/desktop/src/shell/navigation/row.rs",
+        "apps/desktop/src/shell/navigation/source.rs",
+        "apps/desktop/src/shell/navigation/view_model.rs",
+        "apps/desktop/src/shell/view/sidebar/pinned_area.rs",
+        "crates/opencode-i18n/locales/official/en.json",
+        "crates/opencode-ui/src/popup/menu.rs",
+        "crates/opencode-ui/src/popup/view.rs",
+        "features/settings/src/row_layout.rs"
+      ],
+      "status_evidence": "Ported in #2664 (06105dfdd9): replaces Filter sessions with NavigationViewMenu (List options) using Menu::submenu_value trailing hints and removes Filters/filtered_out, switches manual group headers to 10x10 group_square with trailing chevron + 18 pt indented 1 pt rail at x=12.5 and 6 pt collapsed-group spacing, adds FormItem::Worktree (defaulting to Icon), and switches unselected titles to UI regular vs UI_MED when selected.",
       "depends_on": "none",
       "risks": "none",
       "workstream": "N/A"

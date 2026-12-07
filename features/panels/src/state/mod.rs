@@ -95,14 +95,6 @@ impl Visibility {
     }
 }
 
-/// Explicit autofocus request for a side-panel New tab view (`new-tab-machine.ts`, opencode#66818).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NewTabFocus {
-    #[default]
-    Idle,
-    Requested { pane: SessionPane, token: u64 },
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewTabEntry {
     pub id: String,
@@ -379,6 +371,7 @@ pub struct SideState {
     pub strips: Rc<[StripScroll; 3]>,
     /// Chrome-style mouse-close tab width holds per pane (`tab-strip-widths.ts`, `opencode#66887`).
     pub width_holds: [StripWidthHold; 3],
+    pub(crate) tabbar_drag_w: [Cell<Option<f32>>; 3],
     /// One side panel open state shared across sessions while `sharedSidePanel` is on (#64950).
     pub shared_open: Option<bool>,
     /// Sessions that mounted the side region while `shared_open` was true (transient, for smooth close).
@@ -386,7 +379,6 @@ pub struct SideState {
     pub sessions: HashMap<String, SessionSideState>,
     pub adding: Vec<NewTabEntry>,
     pub chosen_new_tab: HashMap<SessionPane, String>,
-    pub new_tab_focus: NewTabFocus,
     pub compact: crate::width::CompactState,
     pub(crate) next_new_serial: u64,
     /// The last [`resolve_side_region`]: the plugins' surface versions and the `Tracked`
@@ -416,7 +408,7 @@ impl Default for SideState {
             closing: Default::default(),
             menu: SideMenu::Closed,
             strips: Rc::default(),
-            width_holds: Default::default(),
+            width_holds: Default::default(), tabbar_drag_w: Default::default(),
             resolved: Default::default(),
             resolved_gen: Cell::new(0),
             tabs_stamp: Cell::new(None),
@@ -425,7 +417,6 @@ impl Default for SideState {
             sessions: HashMap::new(),
             adding: Vec::new(),
             chosen_new_tab: HashMap::new(),
-            new_tab_focus: NewTabFocus::Idle,
             compact: Default::default(),
             next_new_serial: 1,
         }

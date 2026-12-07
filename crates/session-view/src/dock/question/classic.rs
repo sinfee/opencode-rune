@@ -40,7 +40,7 @@ const TUCK: f32 = 9.0;
 pub(super) const PANE_GAP: f32 = 8.0;
 pub(super) const MIN_H: f32 = 240.0;
 /// The fold's spring (`useSpring`, 0.3 s without bounce).
-const FOLD: Spring = Spring::new(0.3, 0.0);
+pub(super) const FOLD: Spring = Spring::new(0.3, 0.0);
 const MAC: bool = cfg!(target_os = "macos");
 
 pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
@@ -238,7 +238,7 @@ fn card(p: &Pal, picked: bool, ring: bool, keyboard: bool) -> El {
     let ease = feedback(keyboard);
     let wash = p.layer2;
     // Its hairline, elevation and ring change at once (`Spring::NONE`): only the hover and the wash ease.
-    let c = row().w_full().gap(8.0).radius(6.0).fill(p.bg_base).motion(Spring::NONE).hover_motion(ease, ease);
+    let c = row().w_full().gap(8.0).radius(6.0).fill(p.bg_base).motion(Spring::NONE).hover_motion(crate::style::INSTANT, crate::style::INSTANT);
     let c = if picked {
         // `--v2-elevation-raised`; CSS paints its first shadow on top, so the last goes first.
         let [far, near, edge_ring, edge] = p.raised;

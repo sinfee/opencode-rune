@@ -98,6 +98,10 @@ pub enum SettingsRequest {
         value: String,
         previous: String,
     },
+    LoadGoUsage {
+        key: ServerKey,
+        active_dir: Option<String>,
+    },
     LoadTitleModel {
         key: ServerKey,
     },
@@ -207,6 +211,10 @@ pub enum SettingsReply {
         key: ServerKey,
         previous: String,
         failed: Option<WireError>,
+    },
+    GoUsageLoaded {
+        key: ServerKey,
+        go: Option<opencode_ui::go_meter::GoUsage>,
     },
     TitleModelLoaded {
         key: ServerKey,
@@ -403,6 +411,11 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).err();
             SettingsReply::ServerShellSaved { key, previous, failed }
         }
+        SettingsRequest::LoadGoUsage { key, active_dir } => {
+            let path = format!("/api/experimental/usage/limits{}", location_query(active_dir.as_deref()));
+            let go = srv.get(&path).ok().as_ref().and_then(opencode_ui::go_meter::parse_go_usage);
+            SettingsReply::GoUsageLoaded { key, go }
+        }
         SettingsRequest::LoadTitleModel { key } => {
             let config = srv.get("/api/config").ok();
             let current = config.as_ref().and_then(Value::as_array).map(|entries| extract_global_title_model(entries));
@@ -587,6 +600,17 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
                 host.toast_failed_wire(t!("common.requestFailed").into(), &e);
             } else {
                 host.on_server_shell_changed(&key);
+            }
+        }
+        SettingsReply::GoUsageLoaded { key, go } => {
+            tx.instant();
+            match go {
+                Some(go) => {
+                    host.settings_pages_mut().go_usage.by_server.insert(key, go);
+                }
+                None => {
+                    host.settings_pages_mut().go_usage.by_server.remove(&key);
+                }
             }
         }
         SettingsReply::TitleModelLoaded { key, current } => {

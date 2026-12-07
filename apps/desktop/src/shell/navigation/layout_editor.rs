@@ -3,7 +3,7 @@
 
 use opencode_feature_settings::new_navigation::RowDetails;
 use opencode_feature_settings::row_layout::{FormItem, ItemForm, Lane, RowItem, RowLayout};
-use opencode_i18n::t;
+use opencode_i18n::{plural, t};
 use opencode_ui::focus::FocusExt;
 use opencode_kernel::AppOverlays as _;
 use opencode_ui::palette::{Pal, kit};
@@ -22,7 +22,7 @@ const LANE_HEAD: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 const SUB_META: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
 
 pub fn open(s: &mut App, tx: &mut Tx) {
-    let initial = s.settings.new_navigation.row_layout.clone().unwrap_or_default();
+    let initial = s.settings.new_navigation.row_layout.clone().unwrap_or_else(RowLayout::default_custom);
     super::state_mut(s).layout_editor = Some(initial);
     s.on_overlay_opened(OVERLAY_ID, None);
     tx.instant();
@@ -69,7 +69,13 @@ fn sample_item_el(s: &App, p: &Pal, item: RowItem, layout: &RowLayout, sample: &
             }
             Some(r)
         }
-        RowItem::Worktree => Some(text("opencode-sidebar".to_owned()).font(SUB_META).color(p.faint).truncate()),
+        RowItem::Worktree => {
+            let mut r = row().gap(3.0).center_y().child(icon(&ic::OUTLINE_WORKTREE, 12.0).color(p.icon_muted));
+            if layout.form(FormItem::Worktree) == ItemForm::Name {
+                r = r.child(text("opencode-sidebar".to_owned()).font(SUB_META).color(p.faint).truncate());
+            }
+            Some(r)
+        }
         RowItem::Server => {
             let name = sample.server?;
             let mut r = row().gap(3.0).center_y().child(icon(&ic::SERVER, 12.0).color(p.icon_muted));
@@ -78,13 +84,13 @@ fn sample_item_el(s: &App, p: &Pal, item: RowItem, layout: &RowLayout, sample: &
             }
             Some(r)
         }
-        RowItem::Subagents => (sample.subagents > 0).then(|| text(format!("+{}", sample.subagents)).font(SUB_META).color(p.faint)),
+        RowItem::Subagents => (sample.subagents > 0).then(|| text(plural!("navigation.running", sample.subagents)).font(SUB_META).color(p.faint)),
     }
 }
 
 fn preview_row(s: &App, p: &Pal, layout: &RowLayout, sample: &SampleRow<'_>) -> El {
     let mut c = col().key(sample.key).w_full().px(8.0).py(5.0).gap(2.0).radius(6.0);
-    for (idx, lane) in [&layout.line1, &layout.line2].into_iter().enumerate() {
+    for (idx, lane) in [&layout.line1, &layout.line2, &layout.line3].into_iter().enumerate() {
         if lane.is_empty() {
             continue;
         }
@@ -108,11 +114,12 @@ fn build_item_menu(layout: &RowLayout, item: RowItem) -> Menu {
     let lane = layout.lane_of(item);
     let items = layout.lane(lane);
     let pos = items.iter().position(|&x| x == item).unwrap_or(0);
+    let ordered = lane != Lane::Hidden;
     let mut menu = Menu::new(t!("navigation.layout.itemOptions", item = item.label()))
         .align(Align::Start)
         .min_width(176.0)
-        .item(Item::new("nle:left", t!("navigation.layout.moveLeft")).enabled(pos > 0))
-        .item(Item::new("nle:right", t!("navigation.layout.moveRight")).enabled(pos + 1 < items.len()))
+        .item(Item::new("nle:left", t!("navigation.layout.moveLeft")).enabled(ordered && pos > 0))
+        .item(Item::new("nle:right", t!("navigation.layout.moveRight")).enabled(ordered && pos + 1 < items.len()))
         .separator();
     for target in Lane::ALL {
         if target == lane {
@@ -124,6 +131,7 @@ fn build_item_menu(layout: &RowLayout, item: RowItem) -> Menu {
         let lbl = match target {
             Lane::Line1 => t!("navigation.layout.moveTo.line1"),
             Lane::Line2 => t!("navigation.layout.moveTo.line2"),
+            Lane::Line3 => t!("navigation.layout.moveTo.line3"),
             Lane::Hidden => t!("navigation.layout.moveTo.hidden"),
         };
         menu = menu.item(Item::new(format!("nle:to:{}", target.name()), lbl));
@@ -145,6 +153,7 @@ fn apply_item_menu(s: &mut App, item: RowItem, picked: &str) {
         "nle:right" => cur.nudge_item(item, 1),
         "nle:to:line1" => cur.move_item(item, Lane::Line1, None),
         "nle:to:line2" => cur.move_item(item, Lane::Line2, None),
+        "nle:to:line3" => cur.move_item(item, Lane::Line3, None),
         "nle:to:hidden" => cur.move_item(item, Lane::Hidden, None),
         "nle:form:icon" => item.form_item().map_or(cur.clone(), |fi| cur.set_form(fi, ItemForm::Icon)),
         "nle:form:name" => item.form_item().map_or(cur.clone(), |fi| cur.set_form(fi, ItemForm::Name)),
@@ -220,7 +229,7 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let Some(layout) = super::state(s).layout_editor.as_ref() else {
         return Vec::new();
     };
-    let is_default = *layout == RowLayout::default();
+    let is_default = *layout == RowLayout::default_custom();
 
     let preview = col()
         .key("navigation-layout-preview")
@@ -267,7 +276,7 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             if !is_default {
                 tx.instant();
-                super::state_mut(s).layout_editor = Some(RowLayout::default());
+                super::state_mut(s).layout_editor = Some(RowLayout::default_custom());
             }
         })
         .child(text(t!("navigation.layout.reset")).font(UI).color(if is_default { p.faint } else { p.muted }));

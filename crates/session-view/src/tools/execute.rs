@@ -78,7 +78,7 @@ pub fn execute<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_changes
     let code = field(c.input, "code").map(str::trim_end).filter(|code| !code.is_empty());
     let view_code = code.filter(|_| *c.status != ToolStatus::Pending).map(|_| view_code_button::<S>(p, cx.session, c.id).ml(4.0));
     let line = trigger(s, p, cx, c, d, t, Press::None, view_code);
-    let root = col().w_full().hover_group_focus().child(line);
+    let root = col().w_full().hover_group_focus().hover_motion(INSTANT, INSTANT).child(line);
     if !opens {
         return root;
     }
@@ -343,7 +343,9 @@ pub(super) fn view_code_button<S: TimelineHost>(p: &Pal, session: &str, id: &str
             .press(p.pressed)
             .hover_motion(INSTANT, INSTANT)
             .on_press_tx(move |s: &mut S, _: &mut Tx| {
-                s.expanded_mut().insert(open.clone());
+                let expanded = s.expanded_mut();
+                expanded.retain(|k| !k.starts_with("execute-details:"));
+                expanded.insert(open.clone());
             })
             .child(icon(&rune_theme_opencode::icons::CODE_SLASH, 14.0).color(p.text)),
     )

@@ -25,6 +25,7 @@ use opencode_ui::style::SESSION as SPEECH_BUBBLE;
 
 pub mod attachment;
 pub mod badge;
+pub mod directory;
 pub mod fuzzysort;
 pub mod index;
 pub mod list;
@@ -36,7 +37,7 @@ pub use attachment::{AttachedItem, active_mention_range, attachment_mention_labe
 pub use badge::{bubble, bubble_text, echo, echo_mentions, echo_wire_mentions, kind_of, mention_title, open_mentioned};
 pub use index::{SessionsStamp, mention_items, mention_sessions, merged_roots, shown_mention};
 pub use refs::{ContextMenuItem, ContextMenuSpec, open_session_chip_menu, session_ref_of};
-pub use wire::{Wire, context_input, wire};
+pub use wire::{Wire, context_input, mention_wire, wire};
 
 use list::{Row, Spec, data_list, popup, upsert_sessions};
 
@@ -112,6 +113,8 @@ pub trait MentionsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
 
     /// The composer's directory: the active session's, or where a new draft starts.
     fn active_directory(&self) -> String;
+    /// The server's home folder, for `~` in a `/cd` path.
+    fn directory_home(&self, directory: &str) -> String;
     /// Metadata for session `id`, if loaded.
     fn session_info(&self, id: &str) -> Option<&SessionInfo>;
     /// All loaded session metadata.
@@ -253,6 +256,8 @@ pub struct Mentions {
     pub seq: Seq,
     files_fetch: Latest<(ServerKey, Attempt, Option<Vec<String>>)>,
     sessions_fetch: Latest<(ServerKey, Attempt, Option<Vec<SessionInfo>>)>,
+    /// The `/cd` directory list's search, over a literal path.
+    pub directory: directory::State,
     /// The fixture's files, searched locally.
     pub file_index: Vec<String>,
     fixture_paths: RefCell<LivePaths>,
@@ -267,6 +272,7 @@ impl Mentions {
         self.catalog_fetch.set_waker(waker.clone());
         self.files_fetch.set_waker(waker.clone());
         self.sessions_fetch.set_waker(waker.clone());
+        self.directory.set_waker(waker.clone());
         self.fixture_paths.get_mut().set_waker(waker);
     }
 
@@ -347,6 +353,7 @@ impl Mentions {
             self.close_search();
             self.search_server = None;
         }
+        self.directory.forget(server);
         self.invalidate_cache();
     }
 }
@@ -519,7 +526,7 @@ pub fn sync_search(host: &mut dyn MentionsHost, tx: &mut Tx) {
             m.search_server = Some(server_key.clone());
         }
         match query.as_deref() {
-            Some(q) => search::step(&mut m.seq, &mut m.search, search::Event::Changed { query: q, server, now }),
+            Some(q) => search::step(&mut m.seq, &mut m.search, search::Event::Changed { query: q, files: server, sessions: server, literal: false, now }),
             None => search::step(&mut m.seq, &mut m.search, search::Event::Closed),
         }
     };
@@ -711,16 +718,6 @@ pub fn poll(host: &mut dyn MentionsHost, tx: &mut Tx) -> bool {
         tx.animated();
     }
     changed
-}
-
-/// The prompt's text and mentions for what's in the composer.
-pub fn mention_wire(host: &dyn MentionsHost) -> Wire {
-    let composer = host.composer();
-    let pills: Vec<_> = composer.pills().collect();
-    let directory = host.active_directory();
-    let server = host.server_key();
-    let skills = host.mentions().skills(&server);
-    wire(&composer.text, &pills, &directory, |id| skills.iter().find(|s| s.id == id).map_or_else(|| id.to_owned(), |s| s.name.clone()))
 }
 
 // ---------------------------------------------------------------------------------------------

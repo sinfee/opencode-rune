@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use opencode_kit::model::{Message, Part, ToolStatus};
 use rune::{
-    Color, Cx, Direction, El, GrowthSpec, Key, KeyEvent, Shadow, Span, Spring, SpringPair,
-    TextStyle, Transition, Tx, col, el, icon, row, text,
+    Color, Cx, Direction, El, GrowthSpec, Key, KeyEvent, Shadow, Span, Spring, TextStyle, Tx, col,
+    el, icon, row, text,
 };
 
 use super::Call;
@@ -49,16 +49,26 @@ pub fn key(session: &str, id: &str) -> String {
     format!("execute-details:{session}:{id}")
 }
 
+/// Whether an Execute details sheet is currently mounted for the displayed session.
+pub fn is_open<S: TimelineHost>(s: &S) -> bool {
+    let Some(session) = s.active_session_id() else { return false };
+    let prefix = format!("execute-details:{session}:");
+    s.expanded().iter().any(|k| {
+        k.strip_prefix(&prefix)
+            .is_some_and(|id| s.with_transcript(session, |t| has_call(t, id)).unwrap_or(false))
+    })
+}
+
 /// Closes the open Execute sheet on unmodified Escape before session-level Escape handlers run.
 pub fn on_key<S: TimelineHost>(s: &mut S, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key != Key::Escape || ev.mods.shift || ev.mods.ctrl || ev.mods.alt || ev.mods.cmd {
         return false;
     }
-    if !s.expanded().iter().any(|k| k.starts_with("execute-details:")) {
-        return false;
+    let open = is_open(s);
+    if s.expanded().iter().any(|k| k.starts_with("execute-details:")) {
+        s.expanded_mut().retain(|k| !k.starts_with("execute-details:"));
     }
-    s.expanded_mut().retain(|k| !k.starts_with("execute-details:"));
-    true
+    open
 }
 
 /// What the dialog shows, read from the call.
@@ -181,9 +191,16 @@ fn display_cols(s: &str) -> usize {
 
 /// The open dialog, over the whole window: a scrim, and the Editor Sheet dialog.
 pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
-    let Some(open) = s.expanded().iter().find(|k| k.starts_with("execute-details:")).cloned() else { return Vec::new() };
-    let Some((session, id)) = open.trim_start_matches("execute-details:").split_once(':') else { return Vec::new() };
-    let Some(d) = s.with_transcript(session, |t| find(t, id)).flatten() else { return Vec::new() };
+    let Some(session) = s.active_session_id() else { return Vec::new() };
+    let prefix = format!("execute-details:{session}:");
+    let Some((id, d)) = s.expanded().iter().find_map(|k| {
+        let id = k.strip_prefix(&prefix)?;
+        let d = s.with_transcript(session, |t| find(t, id)).flatten()?;
+        Some((id.to_owned(), d))
+    }) else {
+        return Vec::new();
+    };
+    let id = id.as_str();
     let [win_w, win_h] = cx.layout_size("zoomed").or_else(|| cx.layout_size("window")).unwrap_or([1280.0, 820.0]);
     let size = crate::dialog::DialogSize::Large;
     let (w, max_dialog_h) = (size.width(win_w), size.height(win_h));
@@ -287,13 +304,8 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         ));
     }
 
-    let fade = SpringPair::new(Spring::new(0.15, 0.0), Spring::new(0.12, 0.0));
-    let scrim_t = Transition::opacity().springs(fade);
-    let sheet_t = if s.reduced_motion() {
-        Transition::opacity().springs(fade)
-    } else {
-        Transition::scale(0.96).springs(fade)
-    };
+    let scrim_t = crate::dialog::scrim_transition();
+    let sheet_t = if s.reduced_motion() { scrim_t } else { crate::dialog::transition() };
 
     let sheet = col()
         .key("execute-dialog")
@@ -376,7 +388,7 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
     let num_ink = if spec.is_error { p.danger } else { p.faint };
     let layout = LineLayout {
         dialog_w: spec.dialog_w, gutter_w: spec.gutter_w, hairline: spec.hairline,
-        rail_bg, rail_rule, num_ink, lead_glyph: spec.lead_glyph,
+        rail_bg, rail_rule, num_ink, lead_glyph: spec.lead_glyph, sticky_gutter: false,
     };
 
     let overflows_y = spec.natural_h - spec.max_h > 0.5;
@@ -426,7 +438,7 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
     let scroll_key = format!("execute-scroll-{}-{}", spec.id, spec.part);
     let scrolled = scroller(scroll_key)
         .scroll_xy()
-        .horizontal_track_offset(spec.gutter_w, 0.0)
+        .horizontal_track_offset(spec.gutter_w)
         .bar(Bar::Styled(native_bar(p)))
         .build::<S>(p, viewport, scroll_body);
 
@@ -471,6 +483,7 @@ struct LineLayout {
     rail_rule: Color,
     num_ink: Color,
     lead_glyph: Option<&'static str>,
+    sticky_gutter: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -524,7 +537,10 @@ fn gutter_cell(layout: LineLayout, mark: GutterMark) -> El {
     };
     let mut cell = row()
         .key("g").w(layout.gutter_w).h(LINE_H).pr(8.0).justify_end().center_y()
-        .fill(layout.rail_bg).sticky_left(0.0);
+        .fill(layout.rail_bg);
+    if layout.sticky_gutter {
+        cell = cell.sticky_left(0.0);
+    }
     if let Some(s) = label_str {
         cell = cell.child(align_baseline(text(s.into_owned()).font(GUTTER_FONT).color(layout.num_ink), CODE_FONT, GUTTER_FONT));
     }
@@ -571,6 +587,8 @@ fn build_lines<S: TimelineHost>(
     let (vrows, max_cols) = expand_visual_rows(raw, layout.lead_glyph);
     let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
     let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * max_cols as f32 + CODE_PR);
+    let ascii = raw.len() <= 65_536 && raw.is_ascii();
+    let layout = LineLayout { sticky_gutter: !ascii || min_w - layout.dialog_w > 0.5, ..layout };
     let list = col().key("rows").dir(Direction::Ltr).w_full().min_w(min_w).py(PAD_Y).selection_group(true);
 
     if vrows.len() <= VIRTUAL_LINES {
@@ -583,7 +601,7 @@ fn build_lines<S: TimelineHost>(
     }
 
     let (count, raw_rc, vrows, pal) = (vrows.len(), Rc::<str>::from(raw), Rc::new(vrows), *p);
-    let version = (raw.len(), count, pal.theme, pal.generation, pal.dark, ink.is_some());
+    let version = (raw.len(), count, pal.theme, pal.generation, pal.dark, ink.is_some(), layout.sticky_gutter);
     let el = list
         .growth(GrowthSpec::default())
         .virtual_rows(count, LINE_H, move |_: &S, idx| Cow::Owned(format!("l-{idx}")), move |_: &S, idx| {
@@ -620,6 +638,8 @@ fn build_oversized_preview(p: &Pal, first: &str, last: &str, layout: LineLayout)
     }
     let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
     let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * c1.max(c2).max(1) as f32 + CODE_PR);
+    let ascii = first.len() + last.len() <= 65_536 && first.is_ascii() && last.is_ascii();
+    let layout = LineLayout { sticky_gutter: !ascii || min_w - layout.dialog_w > 0.5, ..layout };
     let mut rows = col().key("rows").dir(Direction::Ltr).w_full().min_w(min_w).py(PAD_Y).selection_group(true);
     let mut idx = 0usize;
     for r in first_rows {
@@ -690,16 +710,7 @@ pub(super) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> 
     }
     let source = s.transcript_source_id();
     let Some(ver) = s.transcript_version(session).filter(|_| source != 0) else {
-        return s.with_transcript(session, |t| {
-            t.messages.iter().rev().any(|m| {
-                let a = match m {
-                    Message::Assistant(a) => a,
-                    Message::Note { step, .. } => step,
-                    _ => return false,
-                };
-                a.parts.iter().any(|part| is_viewable_execute(part) == Some(id))
-            })
-        }).unwrap_or(false);
+        return s.with_transcript(session, |t| assistant_parts(t).any(|p| is_viewable_execute(p) == Some(id))).unwrap_or(false);
     };
     if let Some(hit) = VIEWABLE.with_borrow_mut(|cache| {
         let pos = cache.iter().position(|((src, sid), _, _)| *src == source && sid == session)?;
@@ -717,20 +728,7 @@ pub(super) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> 
         return hit;
     }
     let Some(ids) = s.with_transcript(session, |t| {
-        let mut set = std::collections::HashSet::new();
-        for m in &t.messages {
-            let a = match m {
-                Message::Assistant(a) => a,
-                Message::Note { step, .. } => step,
-                _ => continue,
-            };
-            for part in &a.parts {
-                if let Some(exec_id) = is_viewable_execute(part) {
-                    set.insert(exec_id.to_owned());
-                }
-            }
-        }
-        set
+        assistant_parts(t).filter_map(is_viewable_execute).map(str::to_owned).collect::<std::collections::HashSet<_>>()
     }) else {
         return false;
     };
@@ -745,29 +743,37 @@ pub(super) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> 
     hit
 }
 
+fn assistant_parts(t: &opencode_kit::model::Transcript) -> impl Iterator<Item = &Part> {
+    t.messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Assistant(a) => Some(&a.parts),
+            Message::Note { step, .. } => Some(&step.parts),
+            _ => None,
+        })
+        .flatten()
+}
+
+fn has_call(t: &opencode_kit::model::Transcript, id: &str) -> bool {
+    assistant_parts(t).any(|part| matches!(part, Part::Tool { id: i, .. } if i == id))
+}
+
 /// Call `id` of the transcript, as the dialog shows it.
 fn find(t: &opencode_kit::model::Transcript, id: &str) -> Option<Details> {
     let norm = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
-    t.messages.iter().find_map(|m| {
-        let a = match m {
-            Message::Assistant(a) => a,
-            Message::Note { step, .. } => step,
-            _ => return None,
-        };
-        a.parts.iter().find_map(|part| match part {
-            Part::Tool { id: i, name, status, input, metadata, .. } if i == id => {
-                let c = Call { id, name, status, input, metadata };
-                let error = super::execute::error(&c).map(|e| norm(&e));
-                let output = if *status != ToolStatus::Completed || error.is_some() {
-                    String::new()
-                } else {
-                    let t = norm(&super::plain::clean(super::output(&c))).trim_end().to_owned();
-                    if t.is_empty() || t == "undefined" { String::new() } else { t }
-                };
-                let code = norm(input["code"].as_str().unwrap_or("")).trim_end().to_owned();
-                Some(Details { id: id.to_owned(), code, output, error, status: status.clone() })
-            }
-            _ => None,
-        })
+    assistant_parts(t).find_map(|part| match part {
+        Part::Tool { id: i, name, status, input, metadata, .. } if i == id => {
+            let c = Call { id, name, status, input, metadata };
+            let error = super::execute::error(&c).map(|e| norm(&e));
+            let output = if *status != ToolStatus::Completed || error.is_some() {
+                String::new()
+            } else {
+                let t = norm(&super::plain::clean(super::output(&c))).trim_end().to_owned();
+                if t.is_empty() || t == "undefined" { String::new() } else { t }
+            };
+            let code = norm(input["code"].as_str().unwrap_or("")).trim_end().to_owned();
+            Some(Details { id: id.to_owned(), code, output, error, status: status.clone() })
+        }
+        _ => None,
     })
 }

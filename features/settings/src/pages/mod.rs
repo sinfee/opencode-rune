@@ -9,6 +9,7 @@ pub(crate) mod custom_provider;
 pub mod experimental;
 pub mod extensions;
 pub mod general;
+pub mod go_usage;
 pub mod models;
 pub mod models_title;
 pub mod notifications;
@@ -187,6 +188,8 @@ pub struct State {
     /// The Connected row whose account menu, options or rename field is open on Providers.
     pub accounts: providers::Accounts,
     pub(crate) custom_provider: custom_provider::State,
+    /// Per-server cached OpenCode Go usage allowance and popover state on Providers (`opencode#68413`).
+    pub go_usage: go_usage::State,
     /// Settings search in the rail (`search.rs`).
     pub find: crate::search::Find,
     /// Appearance's three font fields, as typed.
@@ -264,7 +267,10 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         host.switch_server(&key);
     }
     match &page {
-        Page::Providers => host.sync_catalogs(None),
+        Page::Providers => {
+            host.sync_catalogs(None);
+            go_usage::load(host);
+        }
         Page::Models => {
             host.sync_catalogs(None);
             models_title::load(host);
@@ -286,6 +292,9 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
             project::load(host, &dir, *tab);
         }
         _ => {}
+    }
+    if host.settings_pages().page == Page::Providers && page != Page::Providers {
+        go_usage::close(host);
     }
     if host.settings_pages().page == Page::Appearance && page != Page::Appearance {
         theme_picker::dispose(host);

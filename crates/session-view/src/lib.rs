@@ -44,7 +44,6 @@ pub mod subagent_card;
 pub mod timeline;
 pub mod title;
 pub mod tools;
-pub mod traits;
 pub mod turn_diff;
 pub mod turn_errors;
 pub mod turns;
@@ -59,8 +58,6 @@ use opencode_kit::client::Request;
 use opencode_kit::model::{Inbox, InboxItem, ModelRef, ToolStatus, Transcript};
 use rune::{Cx, El, ScrollPos, SelectionChange, TextHighlight, Tx, Waker};
 use rune_knobs::Knobs;
-
-pub use traits::{TimelineActions, TimelineClock, TimelineStateAccess, TranscriptSource};
 
 /// Bundled per-window state for a host that embeds a session timeline.
 #[derive(Default)]
@@ -117,9 +114,11 @@ pub trait TimelineHost: Sized + 'static {
     fn display_hz(&self) -> Option<f64> {
         None
     }
+    /// Raw wall-clock snapshot, without a reactive subscription. Labels use the coarse clocks.
     fn now_ms(&self) -> i64 {
         0
     }
+    /// Explicit non-subscribing read, also for hosts whose legacy `now_ms` still tracks reads.
     fn now_ms_untracked(&self) -> i64 {
         self.now_ms()
     }
@@ -325,9 +324,10 @@ pub trait TimelineHost: Sized + 'static {
     fn reply_link_help(_url: &str) -> Option<String> {
         None
     }
-    /// The inline code in finished reply `body` that names a file the host found, which draws as
-    /// a link (Desktop's `markInlineCode`); `None` while there is none or the reply streams.
-    fn code_links(&self, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashSet<String>>> {
+    /// The inline code in finished reply `body` that names a file the host found, mapped to an
+    /// optional hover tooltip shown when the resolved target differs from what was written
+    /// (Desktop's `markInlineCode`); `None` while there is none or the reply streams.
+    fn code_links(&self, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
         None
     }
     /// Changes whenever a [`TimelineHost::code_links`] answer may have, so rows with code build again.

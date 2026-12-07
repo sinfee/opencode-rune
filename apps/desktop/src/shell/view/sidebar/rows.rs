@@ -39,6 +39,7 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
     let mark = match s.tab_status(&id) {
         Some(crate::TabStatus::Busy) => Some(activity_ring(p).key("ring")),
         _ if crate::session_menu::preferences::muted(r.server, &id) => Some(super::pins::muted_mark(p)),
+        Some(crate::TabStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
         Some(crate::TabStatus::Unread) if !r.active => Some(status_dot(p, Dot::Unread, DOT)),
         Some(crate::TabStatus::Failed) if !r.active => Some(status_dot(p, Dot::Failed, DOT)),
         _ => None,
@@ -53,7 +54,7 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
         .w_full()
         .h(28.0)
         .pl(start)
-        .pr(4.0)
+        .pr(if mark.is_some() { 4.0 } else { 8.0 })
         .gap(8.0)
         .center_y()
         .radius(6.0)
@@ -66,7 +67,9 @@ pub(super) fn session_row(s: &App, p: &Pal, key: String, r: SessionRow) -> El {
     if let Some(label) = r.label {
         row = row.child(text(label).key("server").font(LABEL).color(p.faint).shrink().truncate());
     }
-    row = row.child(el().key("status").size(20.0, 20.0).center().children(mark));
+    if let Some(m) = mark {
+        row = row.child(el().key("status").size(20.0, 20.0).center().child(m));
+    }
     if r.open_tab {
         row = row.child(el().key("open-tab").label(t!("sidebar.organize.openTab")).pin(Some(8.0), None, None, None).size(16.0, 16.0).center().child(el().size(4.0, 4.0).radius(2.0).fill(p.icon_faint)));
     } else if let Some(proj) = r.project {

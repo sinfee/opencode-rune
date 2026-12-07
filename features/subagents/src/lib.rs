@@ -19,7 +19,7 @@ pub use cache::running_subagents;
 use std::collections::HashSet;
 
 use opencode_kit::model::{SessionInfo, Transcript};
-use rune::{Edge, Effect, El, KeyEvent, Reveal, SpringPair, Transition, Tx, col, row, text};
+use rune::{Edge, Effect, El, KeyEvent, Reveal, SpringPair, Transition, Tx, col, el, icon, row, text};
 use rune_knobs::{Knob, Knobs};
 use session_view::focus::FocusExt;
 use session_view::inline::InlineSwap;
@@ -52,11 +52,12 @@ pub struct Running {
     pub started: i64,
 }
 
-/// Display labels for a subagent's model in `SubagentBar`
-/// (`packages/app/src/session/composer/subagent-bar.tsx:16`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Display labels and provider logo for a subagent's model in `SubagentBar` and activity rows
+/// (`subagent-bar.tsx:16`, `activity-chips.tsx:22`, `opencode#68460`).
+#[derive(Clone, Debug)]
 pub struct SubagentModel {
     pub provider: Option<String>,
+    pub provider_icon: Option<&'static rune::Icon>,
     pub name: String,
     pub variant: Option<String>,
 }
@@ -201,9 +202,10 @@ pub fn subtree_running(host: &dyn SubagentsHost, id: &str) -> bool {
     host.running_sessions().iter().any(|r| descends(host, r, id))
 }
 
-/// The clock running times count to: the host clock's last whole second.
+/// Subscribe the status bar's region to whole seconds, even while a tool emits no events.
+/// The visible-run poll in `timeline-extras::agent_rows` owns the existing 1 Hz wake.
 pub fn run_clock(host: &dyn SubagentsHost) -> i64 {
-    host.now_ms().div_euclid(1000) * 1000
+    host.now_second_ms()
 }
 
 /// The open activity panel's elapsed-time clock, backed by the host's dedicated clock slot so
@@ -439,14 +441,15 @@ pub fn chip_with_knobs(knobs: &Knobs, p: &Pal, key: &str, label: String, open: b
 
 /// The capsule's list (`session-activity-panel`): a floating menu above the capsule, start
 /// edges aligned, one 28pt row per running subagent with the spinner, a named agent's badge
-/// (none for the default `general`), its task in muted text and its own run time in 11pt right
-/// after it, then one per background shell with the console mark and its command. The task
-/// fades out where it's cut once the menu reaches [`PANEL_W`], the width a shell's panel opens
-/// at, so a list with shells in it opens at that width and drilling in doesn't jump. Hovering a
-/// row swaps its run time for a Stop pill that asks once more before it stops anything
-/// (`shells_view::end`). Past 270pt the rows scroll inside the menu, fading only where rows hide
-/// under its edge, and nothing draws outside it. Its corners are concentric with the rows'
-/// (`PANEL_PAD` + `ROW_RADIUS`), the lit row on `row_active` as every popover's is.
+/// (none for the default `general`), its task in muted text, and its run time in a shared
+/// right-aligned 11pt trailing column, then one per background script or shell with its mark
+/// and command. The task fills the space before the trailing column and fades out where it's
+/// cut once the menu reaches [`PANEL_W`], the width a shell's panel opens at, so a list with
+/// shells in it opens at that width and drilling in doesn't jump. Hovering a row swaps its run
+/// time for a Stop pill pinned to the same right edge that asks once more before it stops
+/// anything (`shells_view::end`). Past 270pt the rows scroll inside the menu, fading only where
+/// rows hide under its edge, and nothing draws outside it. Its corners are concentric with the
+/// rows' (`PANEL_PAD` + `ROW_RADIUS`), the lit row on `row_active` as every popover's is.
 pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<El> {
     if !host.shells().activity.is_open() {
         return None;
@@ -461,21 +464,25 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
         let (parent, child, title, agent) = (id.to_owned(), it.session.clone(), it.label.clone(), it.agent.clone());
         let (visible, hover, stop_key) = (child.clone(), child.clone(), child.clone());
         let name = subagent_name(it);
+        let model = host.subagent_model(&it.session);
         let ms = (it.started > 0).then(|| clock - it.started);
-        let end_el = shells_view::end(host, p, &it.session, activity::Kind::Subagent, ms);
+        let end_el = shells_view::end(host, p, &it.session, activity::Kind::Subagent, ms, layout.time_w);
         list = list.child(
-            build_subagent_row_shell(p, it, name, end_el)
+            build_subagent_row_shell(p, it, name, model.as_ref(), end_el)
                 .on_visible(move |s: &mut H, on, tx: &mut Tx| prefetch_on_visible(s, &visible, on, tx))
                 .on_hover_change(move |s: &mut H, inside, tx: &mut Tx| prefetch_on_hover(s, &hover, inside, tx))
                 .on_press_tx(move |s: &mut H, tx: &mut Tx| open_child_instant(s, &parent, &child, &title, &agent, tx))
                 .on_key(move |s: &mut H, ev: &KeyEvent, tx: &mut Tx| shells_view::stop_on_delete(s, &stop_key, activity::Kind::Subagent, ev, tx)),
         );
     }
+    if !layout.items.is_empty() && (!layout.scripts.is_empty() || !layout.shell_items.is_empty()) {
+        list = list.child(el().key("activity-sep").w_full().py(4.0).child(session_view::popover::divider(p, "rule")));
+    }
     for sc in &layout.scripts {
-        list = list.child(shells_view::script_row(host, p, sc));
+        list = list.child(shells_view::script_row(host, p, sc, layout.time_w));
     }
     for sh in &layout.shell_items {
-        list = list.child(shells_view::row_of(host, p, sh));
+        list = list.child(shells_view::row_of(host, p, sh, layout.time_w));
     }
     // `MenuScroll` (`activity-chips.tsx:214`). What it holds comes in with the list, not on fades
     // of its own.
@@ -489,6 +496,7 @@ struct PanelLayout {
     items: Vec<Running>,
     scripts: Vec<jobs::Script>,
     shell_items: Vec<Shell>,
+    time_w: f32,
     width: f32,
     h: f32,
     label: String,
@@ -516,16 +524,17 @@ fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayou
     let command_w = commands.map(|c| width(&shells_view::one_line(c), shells_view::COMMAND)).fold(0.0, f32::max);
     let span = label_w.max(command_w);
     let starts = items.iter().map(|it| it.started).chain(scripts.iter().map(|sc| sc.started)).chain(shell_items.iter().map(|sh| sh.started));
-    let end_w = starts.map(|started| shells_view::end_w((started > 0).then(|| clock - started))).fold(0.0, f32::max);
+    let time_w = starts.map(|started| shells_view::time_w((started > 0).then(|| clock - started))).fold(0.0, f32::max);
     // Panel inset 4 + hairline 0.5, row inset 4, then the mark, the task (or command) and the
-    // row's end, 6 apart.
-    let natural = 2.0 * (PANEL_PAD + 0.5 + 4.0) + 16.0 + 6.0 + span + 6.0 + end_w + if session_view::style::hover_none() { 46.0 } else { 0.0 };
+    // shared trailing column, 6 apart with 8 more before the column (`activity-chips.css:9-64`).
+    let natural = 2.0 * (PANEL_PAD + 0.5 + 4.0) + 16.0 + 6.0 + span + 6.0 + shells_view::END_GAP_EXTRA + shells_view::panel_end_w(time_w);
     // A list with shells opens as wide as a shell's panel, so drilling into one doesn't jump.
     let width = if shell_items.is_empty() { natural.clamp(PANEL_MIN_W, PANEL_W).ceil() } else { PANEL_W };
     let n = items.len() + scripts.len() + shell_items.len();
-    let h = (n as f32 * panel_row() + 2.0 * PANEL_PAD).min(PANEL_MAX_H);
+    let sep_h = if !items.is_empty() && (!scripts.is_empty() || !shell_items.is_empty()) { 9.0 } else { 0.0 };
+    let h = (n as f32 * panel_row() + sep_h + 2.0 * PANEL_PAD).min(PANEL_MAX_H);
     let label = activity::summary(items.len(), scripts.len(), shell_items.len()).label;
-    Some(PanelLayout { items, scripts, shell_items, width, h, label })
+    Some(PanelLayout { items, scripts, shell_items, time_w, width, h, label })
 }
 
 /// The agent's name in its column: none for the default `general` agent (`events::agent_name`).
@@ -533,8 +542,14 @@ fn subagent_name(it: &Running) -> String {
     session_view::activity::events::agent_name(Some(&it.agent)).unwrap_or_default()
 }
 
-fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, end_el: El) -> El {
-    row()
+fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&SubagentModel>, end_el: El) -> El {
+    // Leading 16x16 glyph: the subagent model's provider logo when known, else the activity ring
+    // (`activity-chips.tsx:373-387`, `opencode#68460`).
+    let leading = match model.and_then(|m| m.provider_icon) {
+        Some(logo) => el().key("model-icon").size(16.0, 16.0).center().child(icon(logo, 16.0).color(p.icon_muted)),
+        None => activity_ring_sized(p, 16.0),
+    };
+    let mut r = row()
         .key(format!("sub-{}", it.session))
         .role("menuitem")
         .label(if name.is_empty() { it.label.clone() } else { format!("{name} {}", it.label) })
@@ -548,12 +563,21 @@ fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, end_el: El) -> 
         .hover(p.row_active)
         .hover_motion(INSTANT, INSTANT)
         .hover_group_focus()
-        .child(activity_ring_sized(p, 16.0))
-        // A `general` row's task sits right after the spinner; a named agent's compact badge comes
-        // before its task.
+        .child(leading)
+        // A `general` row's task sits right after the leading glyph; a named agent's compact badge
+        // comes before its task.
         .children((!name.is_empty()).then(|| session_view::popover::badge(p, &name).key("agent")))
-        .child(text(it.label.clone()).key("label").dir(rune::Direction::Auto).font(UI).color(p.muted).truncate_fade().shrink().min_w(0.0))
-        .child(end_el)
+        .child(text(it.label.clone()).key("label").dir(rune::Direction::Auto).font(UI).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
+        .child(end_el);
+    if let Some(m) = model {
+        let tip = match &m.variant {
+            Some(v) => format!("{} {}", m.name, opencode_kit::model::capitalize(v)),
+            None => m.name.clone(),
+        };
+        let side = if opencode_i18n::direction() == opencode_i18n::Direction::Rtl { rune::Side::Right } else { rune::Side::Left };
+        r = r.help(tip).help_side(side);
+    }
+    r
 }
 
 fn build_panel_frame(knobs: &Knobs, p: &Pal, width: f32, label: String, rows: El) -> El {
@@ -599,7 +623,7 @@ pub(crate) const ROW_RADIUS: f32 = 4.0;
 pub(crate) const PANEL_RADIUS: f32 = PANEL_PAD + ROW_RADIUS;
 /// The list's width bounds; a shell's panel opens at the widest, so drilling in never jumps.
 const PANEL_MIN_W: f32 = 240.0;
-pub(crate) const PANEL_W: f32 = 480.0;
+pub(crate) const PANEL_W: f32 = 420.0;
 pub(crate) fn panel_row() -> f32 {
     if session_view::style::hover_none() { 44.0 } else { 28.0 }
 }
