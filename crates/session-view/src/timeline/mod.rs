@@ -455,27 +455,32 @@ pub fn turn_rows(out: &mut Vec<RowSpec>, steps: &[Entry], start: usize, end: usi
     let direct = end - start == steps.len();
     // Whether the row above was a tool; `None` above the turn's first row.
     let mut prev: Option<bool> = None;
-    for (i, b) in blocks.into_iter().enumerate() {
+    let take_locs = |at: &mut Vec<turns::Loc>| {
+        let mut moved = std::mem::take(at);
+        if moved.capacity() > moved.len().saturating_add(8) { moved.shrink_to_fit(); }
+        Some(std::rc::Rc::new(moved))
+    };
+    for (i, mut b) in blocks.into_iter().enumerate() {
         let tool = !matches!(b, Block::Text { .. });
         let pt = part_gap(prev, tool);
         let shimmers = match &b {
-            Block::Thought { live: thinking, steps, .. } => *thinking || (live && steps.iter().any(|st| matches!(st, Step::Thought { secs: None, .. }))),
+            Block::Thought { live: thinking, steps, .. } => *thinking || (live && steps.iter().any(|st| matches!(st, Step::Thought { took_ms: None, .. }))),
             Block::Group { steps, .. } => {
                 live && !steps.is_empty()
                     && steps.iter().all(|st| matches!(st, Step::Thought { .. }))
-                    && steps.iter().any(|st| matches!(st, Step::Thought { secs: None, .. }))
+                    && steps.iter().any(|st| matches!(st, Step::Thought { took_ms: None, .. }))
             }
             _ => false,
         };
         let (after_changes, script_loc) = script_links.get(i).copied().unwrap_or((false, None));
         let (kind, loc, group) = if direct {
-            match &b {
-                Block::Group { at, .. } => (TurnRowKind::Group { after_changes }, None, Some(std::rc::Rc::new(at.clone()))),
-                Block::Events { at, .. } => (TurnRowKind::Events, None, Some(std::rc::Rc::new(at.clone()))),
+            match &mut b {
+                Block::Group { at, .. } => (TurnRowKind::Group { after_changes }, None, take_locs(at)),
+                Block::Events { at, .. } => (TurnRowKind::Events, None, take_locs(at)),
                 Block::Subagent { at, .. } => (TurnRowKind::Subagent, Some(*at), None),
                 Block::Question { at, .. } => (TurnRowKind::Question, Some(*at), None),
-                Block::Thought { at, live: thinking, .. } => (TurnRowKind::Thought { thinking: *thinking }, None, Some(std::rc::Rc::new(at.clone()))),
-                Block::Calls { kind: k, at, .. } => (TurnRowKind::Calls { kind: *k, after_changes, script_loc }, None, Some(std::rc::Rc::new(at.clone()))),
+                Block::Thought { at, live: thinking, .. } => (TurnRowKind::Thought { thinking: *thinking }, None, take_locs(at)),
+                Block::Calls { kind: k, at, .. } => (TurnRowKind::Calls { kind: *k, after_changes, script_loc }, None, take_locs(at)),
                 Block::Text { .. } => (TurnRowKind::Fallback, None, None),
             }
         } else {

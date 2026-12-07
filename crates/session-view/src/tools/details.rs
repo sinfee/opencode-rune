@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use opencode_kit::model::{Message, Part, ToolStatus};
 use rune::{
-    Color, Cx, Direction, El, GrowthSpec, Shadow, Span, TextStyle, Transition, Tx, col, el, icon,
-    row, text,
+    Color, Cx, Direction, El, GrowthSpec, Key, KeyEvent, Shadow, Span, Spring, SpringPair,
+    TextStyle, Transition, Tx, col, el, icon, row, text,
 };
 
 use super::Call;
@@ -49,6 +49,18 @@ pub fn key(session: &str, id: &str) -> String {
     format!("execute-details:{session}:{id}")
 }
 
+/// Closes the open Execute sheet on unmodified Escape before session-level Escape handlers run.
+pub fn on_key<S: TimelineHost>(s: &mut S, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape || ev.mods.shift || ev.mods.ctrl || ev.mods.alt || ev.mods.cmd {
+        return false;
+    }
+    if !s.expanded().iter().any(|k| k.starts_with("execute-details:")) {
+        return false;
+    }
+    s.expanded_mut().retain(|k| !k.starts_with("execute-details:"));
+    true
+}
+
 /// What the dialog shows, read from the call.
 struct Details {
     id: String,
@@ -73,63 +85,22 @@ struct SheetPal {
 
 impl SheetPal {
     fn new(p: &Pal) -> Self {
-        let hex = |s: &str, fb: Color| rune::color::hex(s).unwrap_or(fb);
-        let drop = |y: f32, blur: f32, spread: f32, color: Color| Shadow { y, blur, spread, color, ..Shadow::default() };
-        if p.theme > 0 || p.forced {
-            let mixer = if p.dark { Color::WHITE } else { Color::BLACK };
-            let bg = p.code_bg;
-            let gutter = crate::palette::over(bg, mixer, 0.035);
-            let gutter_rule = opencode_ui::palette::flat(if p.forced { p.border } else { p.border_muted }, gutter);
-            let err_bg = opencode_ui::palette::over(bg, p.danger, if p.dark { 0.10 } else { 0.06 });
-            let err_gutter = opencode_ui::palette::over(err_bg, p.danger, if p.dark { 0.08 } else { 0.06 });
-            let err_rule = p.danger_border.alpha(if p.forced { 0.80 } else { 0.40 });
-            return Self {
-                scrim: p.scrim.alpha((p.scrim.a * 0.65).clamp(0.18, 0.45)),
-                bg,
-                gutter,
-                gutter_rule,
-                err_bg,
-                err_gutter,
-                err_gutter_rule: opencode_ui::palette::flat(err_rule, err_gutter),
-                elevation: p.overlay,
-            };
-        }
-        if p.dark {
-            let (bg, gutter, err_bg) = (hex("#141416", p.code_bg), hex("#19191c", p.layer1), hex("#221213", p.danger_bg));
-            let err_gutter = opencode_ui::palette::over(err_bg, hex("#b4282d", p.danger), 0.10);
-            Self {
-                scrim: Color::BLACK.alpha(0.38),
-                bg,
-                gutter,
-                gutter_rule: opencode_ui::palette::flat(p.border_muted, gutter),
-                err_bg,
-                err_gutter,
-                err_gutter_rule: opencode_ui::palette::flat(p.danger_border.alpha(0.38), err_gutter),
-                elevation: [
-                    drop(18.0, 40.0, 0.0, Color::BLACK.alpha(0.52)),
-                    drop(4.0, 10.0, 0.0, Color::BLACK.alpha(0.38)),
-                    drop(0.0, 0.0, 0.5, Color::WHITE.alpha(0.14)),
-                    drop(-0.5, 0.0, 0.0, Color::WHITE.alpha(0.08)),
-                ],
-            }
-        } else {
-            let (bg, gutter, err_bg) = (hex("#ffffff", p.bg_base), hex("#f5f5f7", p.layer1), hex("#fdf3f2", p.danger_bg));
-            let err_gutter = opencode_ui::palette::over(err_bg, hex("#b4282d", p.danger), 0.10);
-            Self {
-                scrim: Color::BLACK.alpha(0.20),
-                bg,
-                gutter,
-                gutter_rule: opencode_ui::palette::flat(p.border_muted, gutter),
-                err_bg,
-                err_gutter,
-                err_gutter_rule: opencode_ui::palette::flat(p.danger_border.alpha(0.55), err_gutter),
-                elevation: [
-                    drop(18.0, 38.0, 0.0, Color::BLACK.alpha(0.11)),
-                    drop(4.0, 10.0, 0.0, Color::BLACK.alpha(0.07)),
-                    drop(0.0, 0.0, 0.5, Color::BLACK.alpha(0.11)),
-                    Shadow::default(),
-                ],
-            }
+        let mixer = if p.dark { Color::WHITE } else { Color::BLACK };
+        let bg = p.code_bg;
+        let gutter = crate::palette::over(bg, mixer, if p.dark { 0.035 } else { 0.03 });
+        let gutter_rule = opencode_ui::palette::flat(if p.forced { p.border } else { p.border_muted }, gutter);
+        let err_bg = opencode_ui::palette::over(bg, p.danger, if p.dark { 0.10 } else { 0.06 });
+        let err_gutter = opencode_ui::palette::over(err_bg, p.danger, if p.dark { 0.08 } else { 0.06 });
+        let err_rule = p.danger_border.alpha(if p.forced { 0.80 } else { 0.45 });
+        Self {
+            scrim: p.scrim.alpha((p.scrim.a * 0.65).clamp(0.18, 0.45)),
+            bg,
+            gutter,
+            gutter_rule,
+            err_bg,
+            err_gutter,
+            err_gutter_rule: opencode_ui::palette::flat(err_rule, err_gutter),
+            elevation: p.overlay,
         }
     }
 }
@@ -213,7 +184,7 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
     let Some(open) = s.expanded().iter().find(|k| k.starts_with("execute-details:")).cloned() else { return Vec::new() };
     let Some((session, id)) = open.trim_start_matches("execute-details:").split_once(':') else { return Vec::new() };
     let Some(d) = s.with_transcript(session, |t| find(t, id)).flatten() else { return Vec::new() };
-    let [win_w, win_h] = cx.layout_size("window").unwrap_or([1280.0, 820.0]);
+    let [win_w, win_h] = cx.layout_size("zoomed").or_else(|| cx.layout_size("window")).unwrap_or([1280.0, 820.0]);
     let size = crate::dialog::DialogSize::Large;
     let (w, max_dialog_h) = (size.width(win_w), size.height(win_h));
     let (sp, hairline) = (SheetPal::new(p), border_width(0.5));
@@ -316,22 +287,32 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         ));
     }
 
+    let fade = SpringPair::new(Spring::new(0.15, 0.0), Spring::new(0.12, 0.0));
+    let scrim_t = Transition::opacity().springs(fade);
+    let sheet_t = if s.reduced_motion() {
+        Transition::opacity().springs(fade)
+    } else {
+        Transition::scale(0.96).springs(fade)
+    };
+
     let sheet = col()
         .key("execute-dialog")
         .role("dialog")
         .label_static(opencode_i18n::t!("ui.tool.execute"))
+        .absolute(((win_w - w) * 0.5).max(0.0), size.top(win_h))
         .w(w)
         .max_h(max_dialog_h)
         .radius(RADIUS)
         .fill(sp.bg)
         .elevate(sp.elevation)
-        .transition(Transition::none())
+        .motion(Spring::NONE)
+        .transition(sheet_t)
         .modal(true, close)
+        .raise()
         .child(body);
 
-    let scrim = el().key("execute-scrim").absolute(0.0, 0.0).w_full().h_full().fill(sp.scrim).transition(Transition::none());
-    let modal = col().key("execute-modal").absolute(0.0, 0.0).w_full().h_full().items_center().pt(size.top(win_h)).transition(Transition::none()).child(sheet).raise();
-    vec![scrim, modal]
+    let scrim = el().key("execute-scrim").absolute(0.0, 0.0).w_full().h_full().fill(sp.scrim).transition(scrim_t);
+    vec![scrim, sheet]
 }
 
 fn build_header<S: TimelineHost>(p: &Pal, sp: &SheetPal, d: &Details, close: impl Fn(&mut S) + 'static) -> El {
@@ -361,8 +342,7 @@ fn build_header<S: TimelineHost>(p: &Pal, sp: &SheetPal, d: &Details, close: imp
                 .key("close").role("button").label_static(opencode_i18n::t!("ui.common.close"))
                 .help(opencode_i18n::t!("ui.common.close")).size(20.0, 20.0).center().radius(4.0)
                 .focus_default(p).hover_group_focus().hover(p.hover).press(p.pressed).hover_motion(INSTANT, INSTANT)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    tx.instant();
+                .on_press_tx(move |s: &mut S, _: &mut Tx| {
                     close(s);
                 })
                 .child(icon(&rune_theme_opencode::icons::CLOSE, 16.0).color(p.icon_muted).group_color(p.icon)),
@@ -400,7 +380,7 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
     };
 
     let overflows_y = spec.natural_h - spec.max_h > 0.5;
-    let copy_right = if overflows_y { BAR_GUTTER + 2.0 } else { 7.0 };
+    let copy_right = BAR_GUTTER + 2.0;
     let bg_right = if overflows_y { -(copy_right - BAR_GUTTER) } else { -copy_right };
 
     let copy_key = format!("copy-execute-{}-{}", spec.id, spec.part);
@@ -434,7 +414,7 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
             let inside = (0.0..=pe.w).contains(&pe.x) && (0.0..=pe.h).contains(&pe.y);
             let on_copy_btn = pe.x >= pe.w - (copy_right + 26.0) && pe.y <= 32.0;
             let on_v_bar = overflows_y && pe.x >= pe.w - BAR_GUTTER;
-            let on_h_bar = overflows_x && pe.y >= pe.h - BAR_GUTTER;
+            let on_h_bar = overflows_x && pe.x >= spec.gutter_w && pe.y >= pe.h - BAR_GUTTER;
             if !inside || on_copy_btn || on_v_bar || on_h_bar {
                 tx.live_only();
                 return;
@@ -444,7 +424,11 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
     }
 
     let scroll_key = format!("execute-scroll-{}-{}", spec.id, spec.part);
-    let scrolled = scroller(scroll_key).scroll_xy().bar(Bar::Styled(native_bar(p))).build::<S>(p, viewport, scroll_body);
+    let scrolled = scroller(scroll_key)
+        .scroll_xy()
+        .horizontal_track_offset(spec.gutter_w, 0.0)
+        .bar(Bar::Styled(native_bar(p)))
+        .build::<S>(p, viewport, scroll_body);
 
     let copied = spec.copy_text.to_owned();
     let button = row()
@@ -566,7 +550,7 @@ fn shape_visual_row(
     let (shown, spans) = expand_tabs(slice, spans);
     let base_ink = ink.unwrap_or(p.syntax.parameter);
     row()
-        .key(format!("l-{idx}")).h(LINE_H).items_start()
+        .key(format!("l-{idx}")).w_full().h(LINE_H).items_start()
         .child(gutter_cell(layout, vrow.mark))
         .child(row().key("c").h(LINE_H).pl(CODE_PL).pr(CODE_PR).center_y().child(readable(p, text(shown).font(CODE_FONT).color(base_ink).spans(spans).nowrap())))
 }
@@ -587,7 +571,7 @@ fn build_lines<S: TimelineHost>(
     let (vrows, max_cols) = expand_visual_rows(raw, layout.lead_glyph);
     let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
     let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * max_cols as f32 + CODE_PR);
-    let list = col().key("rows").dir(Direction::Ltr).min_w(min_w).py(PAD_Y).selection_group(true);
+    let list = col().key("rows").dir(Direction::Ltr).w_full().min_w(min_w).py(PAD_Y).selection_group(true);
 
     if vrows.len() <= VIRTUAL_LINES {
         let mut list = list;
@@ -606,7 +590,8 @@ fn build_lines<S: TimelineHost>(
             let paint_ref = paint.as_ref().map(|(side, limit)| (side, &theme, *limit));
             shape_visual_row(&pal, &raw_rc, vrows[idx], paint_ref, ink, layout, idx)
         })
-        .virtual_rows_version(version);
+        .virtual_rows_version(version)
+        .virtual_overscan(0.5, 0.25);
     (el, min_w)
 }
 
@@ -635,7 +620,7 @@ fn build_oversized_preview(p: &Pal, first: &str, last: &str, layout: LineLayout)
     }
     let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
     let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * c1.max(c2).max(1) as f32 + CODE_PR);
-    let mut rows = col().key("rows").dir(Direction::Ltr).min_w(min_w).py(PAD_Y).selection_group(true);
+    let mut rows = col().key("rows").dir(Direction::Ltr).w_full().min_w(min_w).py(PAD_Y).selection_group(true);
     let mut idx = 0usize;
     for r in first_rows {
         rows = rows.child(shape_visual_row(p, first, r, None, None, layout, idx));
@@ -680,22 +665,84 @@ fn format_execute_output(output: &str) -> (String, Option<usize>) {
     (text, json_len)
 }
 
+fn is_viewable_execute(part: &Part) -> Option<&str> {
+    match part {
+        Part::Tool { id, name, status, input, .. }
+            if name == "execute"
+                && *status != ToolStatus::Pending
+                && !input["code"].as_str().unwrap_or("").trim_end().is_empty() =>
+        {
+            Some(id.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// Whether parent `execute` call `id` has finished streaming non-empty code (`canViewExecuteCode`,
 /// `packages/session-ui/src/timeline-next/tools/script.tsx:52-56`, `opencode#67515`).
-pub(super) fn can_view_code(t: &opencode_kit::model::Transcript, id: &str) -> bool {
-    t.messages.iter().any(|m| {
-        let a = match m {
-            Message::Assistant(a) => a,
-            Message::Note { step, .. } => step,
-            _ => return false,
-        };
-        a.parts.iter().any(|part| match part {
-            Part::Tool { id: i, name, status, input, .. } if i == id && name == "execute" => {
-                *status != ToolStatus::Pending && !input["code"].as_str().unwrap_or("").trim_end().is_empty()
+/// Indexed once per `(source_id, session, transcript_version)` so groups with dozens of flattened
+/// Code Mode calls pay `O(1)` per lookup instead of `O(calls × messages)`.
+pub(super) fn can_view_code<S: TimelineHost>(s: &S, session: &str, id: &str) -> bool {
+    type Entry = ((u64, String), u64, std::collections::HashSet<String>);
+    const KEPT: usize = 4;
+    thread_local! {
+        static VIEWABLE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let source = s.transcript_source_id();
+    let Some(ver) = s.transcript_version(session).filter(|_| source != 0) else {
+        return s.with_transcript(session, |t| {
+            t.messages.iter().rev().any(|m| {
+                let a = match m {
+                    Message::Assistant(a) => a,
+                    Message::Note { step, .. } => step,
+                    _ => return false,
+                };
+                a.parts.iter().any(|part| is_viewable_execute(part) == Some(id))
+            })
+        }).unwrap_or(false);
+    };
+    if let Some(hit) = VIEWABLE.with_borrow_mut(|cache| {
+        let pos = cache.iter().position(|((src, sid), _, _)| *src == source && sid == session)?;
+        if cache[pos].1 == ver {
+            let hit = cache[pos].2.contains(id);
+            if pos + 1 < cache.len() {
+                let entry = cache.remove(pos);
+                cache.push(entry);
             }
-            _ => false,
-        })
-    })
+            return Some(hit);
+        }
+        cache.remove(pos);
+        None
+    }) {
+        return hit;
+    }
+    let Some(ids) = s.with_transcript(session, |t| {
+        let mut set = std::collections::HashSet::new();
+        for m in &t.messages {
+            let a = match m {
+                Message::Assistant(a) => a,
+                Message::Note { step, .. } => step,
+                _ => continue,
+            };
+            for part in &a.parts {
+                if let Some(exec_id) = is_viewable_execute(part) {
+                    set.insert(exec_id.to_owned());
+                }
+            }
+        }
+        set
+    }) else {
+        return false;
+    };
+    let hit = ids.contains(id);
+    VIEWABLE.with_borrow_mut(|cache| {
+        cache.retain(|((src, sid), _, _)| !(*src == source && sid == session));
+        if cache.len() >= KEPT {
+            cache.remove(0);
+        }
+        cache.push(((source, session.to_owned()), ver, ids));
+    });
+    hit
 }
 
 /// Call `id` of the transcript, as the dialog shows it.

@@ -453,7 +453,19 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
         .list_markers_outside(true)
         .list_nested_indent(16.0, 28.0)
         .task_checkbox(13.0, 2.0, 12.0, Some(4.0), checkbox(p, true), checkbox_mark(p), checkbox(p, false), checkbox_border(p))
-        .table_card(k)
+        // A table is one flat `bg_base` card in a single 0.5 pt `border_muted` ring, with no inner
+        // body card or tray. The header band lifts 3 % toward the theme's text colour (2 % in light),
+        // and one hairline in the ring's colour runs under the header and between every row.
+        .table_frame(p.bg_base, p.border_muted, 0.5)
+        .table_rules(p.border_muted)
+        .table_header_fill(p.text.alpha(if p.dark { 0.03 } else { 0.02 }))
+        .table_header_pad(12.0, 8.0)
+        .table_cell_padding(12.0, 9.0)
+        // 18 pt lines leave a gap between inline-code pills when a cell wraps.
+        .table_font(TextStyle { weight: 440.0, tracking: -0.04, ..k.ty.ui_compact }.lh(18.0))
+        .table_tabular_figures(true)
+        .table_full_width(true)
+        .table_margin(16.0, 16.0)
         .table_header_text(p.muted)
         .table_header_weight(530.0)
         .table_column_align(false)
@@ -480,7 +492,6 @@ pub fn markdown_style(p: &Pal, color: Color, width: f32) -> MarkdownStyle {
         md.strong_weight(600.0)
             .prose_width(width.min(560.0))
             .table_font(TextStyle::new(13.5, table_w).lh(20.5).tracking(0.03).features("'cv05' 1"))
-            .table_cell_padding(12.0, 9.0)
     } else {
         md
     }
@@ -539,6 +550,40 @@ pub fn busy_ink(k: &rune_kit::Kit) -> Color {
     k.c.icon_muted
 }
 
+/// A session state a navigation row marks with a dot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    Unread,
+    /// A permission or question waits.
+    Attention,
+    Failed,
+}
+
+/// A status dot in a row's 20 pt status slot, as Rune's tab strip draws it (`tab.rs` `DOT`).
+pub const DOT: f32 = 7.0;
+/// A status dot laid over an avatar's corner (`tab.rs` `BADGE`).
+pub const DOT_BADGE: f32 = 6.0;
+
+/// A dot's ink, the tab strip's (`tab.rs` `dot_color`): accent for unread, warning for
+/// attention, danger for a failed turn.
+pub fn dot_color(p: &Pal, dot: Dot) -> Color {
+    match dot {
+        Dot::Unread => p.bg_accent,
+        Dot::Attention => p.warning,
+        Dot::Failed => p.danger,
+    }
+}
+
+/// A `size` pt status dot ([`DOT`] in a slot, [`DOT_BADGE`] over an avatar), keyed by its state.
+pub fn status_dot(p: &Pal, dot: Dot, size: f32) -> El {
+    let key = match dot {
+        Dot::Unread => "unread",
+        Dot::Attention => "attention",
+        Dot::Failed => "failed",
+    };
+    el().key(key).size(size, size).radius(size / 2.0).fill(dot_color(p, dot)).a11y_hidden()
+}
+
 /// Desktop's eased fade into clear (`index.css:224-243`, `select-dialog.css:131-148`): `bg` at
 /// full strength through its sixteen stops, as CSS writes an eased curve as a stop list.
 pub fn eased_fade(bg: Color) -> [(f32, Color); 16] {
@@ -553,4 +598,43 @@ pub fn eased_fade(bg: Color) -> [(f32, Color); 16] {
 /// `t` as the locale's date formats read it.
 pub fn moment(t: LocalTime) -> opencode_i18n::date::Moment {
     opencode_i18n::date::Moment { year: t.year, month: t.month, day: t.day, hour: t.hour, minute: t.minute, offset: t.offset }
+}
+
+/// Line-break characters that split a text run onto multiple lines in Parley / Unicode UAX #14.
+pub fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Collapses runs of whitespace (tabs, line breaks, repeated spaces) into single spaces.
+pub fn collapse_inline_whitespace(s: &str) -> String {
+    if !s.contains(|c: char| is_line_break(c) || (c.is_whitespace() && c != ' ')) && !s.contains("  ") {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_space = false;
+    for ch in s.chars() {
+        if is_line_break(ch) || ch.is_whitespace() {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(ch);
+            in_space = false;
+        }
+    }
+    out
+}
+
+/// Normalizes a display title onto a single line: trims outer whitespace, collapses any embedded
+/// line breaks or non-space whitespace to single spaces, and falls back to `fallback` when blank.
+pub fn single_line_title<'a>(raw: &'a str, fallback: &'a str) -> std::borrow::Cow<'a, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        std::borrow::Cow::Borrowed(fallback)
+    } else if trimmed.contains(|c: char| is_line_break(c) || (c.is_whitespace() && c != ' ')) {
+        std::borrow::Cow::Owned(collapse_inline_whitespace(trimmed))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
 }

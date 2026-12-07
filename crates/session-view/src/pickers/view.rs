@@ -2,7 +2,7 @@
 //! over its window ([`layer`]). The model picker is a dialog of its own ([`super::dialog`]).
 
 use crate::focus::FocusExt;
-use opencode_kit::model::capitalize;
+use opencode_kit::model::{capitalize, effort_label};
 use rune::{Align, Color, El, Side, Spring, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
 
@@ -139,19 +139,9 @@ fn wrap<S: PickerHost>(s: &S, p: &Pal, kind: Kind, button: El) -> El {
             Kind::Agent => Some(opencode_ui::keymap::Bind::Agent),
             Kind::Model => Some(opencode_ui::keymap::Bind::Model),
             Kind::Effort => Some(opencode_ui::keymap::Bind::Variant),
-            Kind::Speed | Kind::Project => None,
+            Kind::Project => None,
         } {
             button = button.help_keys(bind.keycaps());
-        }
-        // The speed's command has no key until Settings > Shortcuts gives it one
-        // (`composer/model.ts` `speed.keybind`).
-        if kind == Kind::Speed {
-            use opencode_ui::keymap::{overrides, sequence};
-            let strokes = sequence::first(super::speed::CYCLE_COMMAND)
-                .unwrap_or_else(|| overrides::command(super::speed::CYCLE_COMMAND).and_then(|k| k.chords().first().copied()).into_iter().collect());
-            if !strokes.is_empty() {
-                button = button.help_keys(sequence::caps(&strokes));
-            }
         }
     }
     let button = button.on_press_tx(move |s: &mut S, tx: &mut Tx| open::<S>(s, kind, tx));
@@ -206,9 +196,8 @@ fn open<S: PickerHost>(s: &mut S, kind: Kind, tx: &mut Tx) {
     }
 }
 
-/// The agent, model, effort and speed triggers for a toolbar with room for all of them: the
-/// agent's only when the host shows it, the effort's only for a model that has efforts, the
-/// speed's only for a model running at another speed than its standard one.
+/// The agent, model and effort triggers for a toolbar with room for all of them: the
+/// agent's only when the host shows it, the effort's only for a model that has efforts.
 pub fn triggers<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
     let selected = s.selection();
     let model = selected.model;
@@ -216,23 +205,14 @@ pub fn triggers<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
     if s.picker_show_agent() {
         out.push(trigger(s, p, Kind::Agent, &capitalize(&selected.agent), p.muted, true));
     }
-    let name = s.pickers().composer_model_name(&model);
+    let name = s.pickers().model_name(&model);
     let provider = s.pickers().provider_label(&model);
     let badge = model_trigger_badge(s, &model.key());
     out.push(model_trigger(s, p, provider.as_deref(), &name, badge.as_ref().map(|(l, d)| (l.as_str(), *d)), true).shrink().min_w(0.0));
     if s.has_effort() {
         out.push(effort_trigger(s, p, &model.variant, true));
     }
-    if s.speed_shown() {
-        out.push(speed_trigger(s, p, true));
-    }
     out
-}
-
-/// The speed's button, after the effort's (`editor.tsx`): shown only away from the standard
-/// speed, so a host asks [`PickerHost::speed_shown`] first.
-pub fn speed_trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
-    trigger(s, p, Kind::Speed, &capitalize(&s.picker_current(Kind::Speed)), p.muted, chevron)
 }
 
 /// The effort's button. "Default", the absence of a choice, shows only while the pointer is
@@ -240,9 +220,10 @@ pub fn speed_trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> El {
 /// (`editor.css:87`); it keeps its room meanwhile without leaking on prompt keyboard focus.
 pub fn effort_trigger<S: PickerHost>(s: &S, p: &Pal, variant: &str, chevron: bool) -> El {
     let default = variant.is_empty() || variant == "default";
-    let label = if default { opencode_i18n::t!("common.default").to_owned() } else { capitalize(variant) };
+    let label = if default { opencode_i18n::t!("common.default").to_owned() } else { effort_label(variant) };
     let button = trigger(s, p, Kind::Effort, &label, p.muted, chevron);
     let shown = crate::style::hover_none() || !default || s.pickers().open() == Some(Kind::Effort) || s.pickers().composer_hovered;
+    let button = button.opacity_motion(rune::Anim::INSTANT);
     let button = if shown { button } else { button.group_opacity(0.0, 1.0) };
     el().key("effort-slot").hover_group_focus().hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT).child(button)
 }
@@ -264,7 +245,7 @@ pub fn picker<S: PickerHost>(s: &S, p: &Pal) -> El {
         // agent menu is as wide as its longest option, with 24 pt before the check.
         Kind::Agent => hug(24.0),
         // `min-width: 160px` (`packages/ui/src/navigation/menu/menu.css`), wider for a longer option.
-        Kind::Effort | Kind::Speed | Kind::Model => hug(MENU.gap).max(160.0),
+        Kind::Effort | Kind::Model => hug(MENU.gap).max(160.0),
     };
     let mut menu = pop::surface::<S>(p, MENU, format!("picker-{}", kind.key()), kind.choose_label())
         .w(width)

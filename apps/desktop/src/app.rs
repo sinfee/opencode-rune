@@ -464,6 +464,9 @@ impl App {
         }
         // After the saved list: a restored session's folder is its info's.
         crate::location_missing::restore(self);
+        if !is_settings {
+            tabs::navigation_switch::sync(self, &mut Tx::default());
+        }
         *self.diag.status = self.live_status();
         self.resume_settings_page();
         true
@@ -566,8 +569,8 @@ impl App {
                 .kernel
                 .slots
                 .untracked(&session_catalog::CATALOG)
-                .lookup(&self.sessions, id)
-                .map(|(i, _)| &self.sessions[i]);
+                .lookup_index(&self.sessions, id)
+                .map(|i| &self.sessions[i]);
         }
         self.sessions.iter().find(|s| s.id == id)
     }

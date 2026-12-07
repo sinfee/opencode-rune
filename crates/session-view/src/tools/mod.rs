@@ -39,9 +39,10 @@ use crate::palette::Pal;
 use crate::style::{HOVER_FADE, TOOL_CODE, UI, arrow, readable};
 
 pub use console::{console_open, follow as shell_follow};
-pub use details::overlay as details_overlay;
+pub use details::{on_key as details_key, overlay as details_overlay};
 pub use files::{draws_card as file_draws_card, group as file_group, is_file_tool, shut_files, shut_group};
 pub use execute::script_output_text;
+pub(crate) use lists::column;
 pub use lists::{read_group, skill_group, skill_name};
 pub use plain::strip_ansi;
 
@@ -209,7 +210,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
         }
         name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
             let repeat = crate::turns::codemode::repeat_count_of(c.metadata);
-            let opens = codemode::mcp_expandable_in(c.input, name, repeat, lists::column(cx.session));
+            let opens = codemode::mcp_expandable_in(c.input, name, repeat, lists::column(s, cx.session));
             Display::of(s, cx, c, opens).open()
         }
         _ => false,
@@ -289,7 +290,7 @@ fn shell_message<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call) -> El {
     let failed = Call { id: &id, name: c.name, status: &ToolStatus::Error, input: c.input, metadata: &metadata };
     // Desktop's card stays shut until pressed (`ToolErrorCard` without `defaultOpen`); the
     // command and its card are as wide as the wider of them.
-    let wide = error::shut_width(s, cx.session, &failed).min(lists::column(cx.session));
+    let wide = error::shut_width(s, cx.session, &failed).min(lists::column(s, cx.session));
     call.min_w(wide).child(error::card_with(s, p, cx.session, &failed, false, 24.0))
 }
 
@@ -318,6 +319,9 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
             fingerprint_execute_metadata(c, shown, flat, &mut h);
         } else {
             fingerprint(c.metadata, &mut h);
+            if flatten && let Some(sid) = c.metadata["sourceCallID"].as_str() {
+                details::can_view_code(s, cx.session, sid).hash(&mut h);
+            }
         }
         // The output the host read from the call's shell (`console::follow`). Include
         // `shell_output_version` so rolling tails capped at 64 KiB still invalidate inner memos.
@@ -513,8 +517,8 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
         return line.child(button.grow(1.0));
     }
     // The buttons' glyphs rest hidden (`group_opacity`), the buttons themselves still pressable,
-    // as Desktop's `basic-tool-action` is.
-    line.child(button).child(row().key("actions").gap(2.0).center_y().children(actions))
+    // as Desktop's `basic-tool-action` is, pinned to the trailing edge (`timeline-next.css`).
+    line.justify_between().child(button).child(row().key("actions").gap(2.0).center_y().children(actions))
 }
 
 fn title<S: TimelineHost>(s: &S, p: &Pal, t: &str, font: rune::TextStyle, d: Display) -> El {
@@ -539,7 +543,7 @@ pub(super) fn source_execute_code_action<S: TimelineHost>(s: &S, p: &Pal, sessio
         return None;
     }
     let source_id = c.metadata["sourceCallID"].as_str()?;
-    let viewable = s.with_transcript(session, |t| details::can_view_code(t, source_id)).unwrap_or(false);
+    let viewable = details::can_view_code(s, session, source_id);
     viewable.then(|| execute::view_code_button::<S>(p, session, source_id).ml(4.0))
 }
 

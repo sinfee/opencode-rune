@@ -7,7 +7,7 @@
 //! a step again, the turn's tail says what failed and counts down to the next attempt in place
 //! (`timeline::tail`, from [`retry_copy`]).
 
-use opencode_kit::model::{Assistant, Notice, NoticeKind, Retry, StepError, capitalize};
+use opencode_kit::model::{Assistant, Notice, NoticeKind, Retry, StepError, capitalize, effort_label};
 use rune::{El, Link, LinkPaint, LocalTime, Span, Tx, col, icon, row, text};
 
 use crate::TimelineHost;
@@ -422,20 +422,11 @@ fn switched_divider<S: TimelineHost>(
             })
             .or(own_previous);
         let variant_only = previous.is_some_and(|x| x.provider == model.provider && x.id == model.id);
-        // A model's faster and slower speeds are models of their own ("gpt-5.5-fast"), so moving
-        // between them is a change of speed (`timeline-next/row.tsx`, opencode#65749).
-        let speed = previous.and_then(|x| s.model_speed_switch(model, x));
-        let (label, variant) = if let Some(speed) = speed {
-            let label = match speed {
-                Some(speed) => opencode_i18n::t!("ui.sessionTimeline.notice.speedSwitched", speed = speed),
-                None => opencode_i18n::t!("ui.sessionTimeline.notice.speedStandard").to_owned(),
-            };
-            (label, None)
-        } else if variant_only {
+        let (label, variant) = if variant_only {
             let label = if model.variant.is_empty() || model.variant == "default" {
-                opencode_i18n::t!("ui.sessionTimeline.notice.variantDefault").to_owned()
+                opencode_i18n::t!("rune.notice.effortDefault").to_owned()
             } else {
-                opencode_i18n::t!("ui.sessionTimeline.notice.variantSwitched", variant = model.variant)
+                opencode_i18n::t!("rune.notice.effortSwitched", effort = effort_label(&model.variant))
             };
             (label, None)
         } else {
@@ -452,7 +443,7 @@ fn switched_divider<S: TimelineHost>(
     }
     words = words.child(faint("label", label));
     if let Some(v) = variant {
-        words = words.child(dot("dot")).child(text(capitalize(v)).key("variant").font(UI).color(p.faint));
+        words = words.child(dot("dot")).child(text(effort_label(v)).key("variant").font(UI).color(p.faint));
     }
     crate::compaction::divider_of(s, p, words, run)
 }

@@ -80,7 +80,7 @@ pub fn toolbar<H: DictationHost + 'static>(host: &H, p: &Pal) -> Option<El> {
         b = b.hover(p.hover).press(p.pressed).on_press_tx(|s: &mut H, tx: &mut Tx| toggle(s, tx));
     }
     // Its slot rides the composer's edge on the panel's spring; the button's own swap lands at once.
-    Some(el().key("mic-slot").size(28.0, 28.0).child(b))
+    Some(el().key("mic-slot").size(28.0, 28.0).mr(4.0).child(b))
 }
 
 struct StatusView {
@@ -129,6 +129,7 @@ pub fn status<H: DictationHost + 'static>(host: &H, p: &Pal) -> Option<El> {
             .child(dismiss.on_press_tx(|s: &mut H, tx: &mut Tx| {
                 if dismiss_error(s) {
                     tx.instant();
+                    tx.follow_edge();
                 }
             }));
     }

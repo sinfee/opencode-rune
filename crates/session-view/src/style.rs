@@ -38,8 +38,8 @@ pub struct ThoughtPart<'a> {
 }
 
 /// A thought in a tool group, as Desktop's `AssistantReasoningContent` (`message-content.tsx`)
-/// draws it in a compact `BasicTool`: a 28 pt trigger reading "Thought" and how long it took
-/// ("0s", faint), or "Thinking" shimmering with its latest heading while it streams shut, the
+/// draws it in a compact `BasicTool`: a 28 pt trigger reading "Thought" (plus how long it took
+/// once >= 1 s), or "Thinking" shimmering with its latest heading while it streams shut, the
 /// disclosure triangle 6 after them, shown under the pointer and while open
 /// (`collapsible.css:27-45`); open, the thought in 13/20 muted Markdown 4 below, 12 in
 /// (`basic-tool.css:350-354`, `message-part.css:672-709`). `secs` is `None` until it finishes;
@@ -122,7 +122,7 @@ pub(crate) fn reasoning_in_row<S: TimelineHost>(s: &S, p: &Pal, key: &str, row_k
         .flatten();
 
     let heading = (!open).then_some(latest_heading).flatten();
-    let duration = (!streaming).then_some(secs).flatten().map(|secs| crate::turns::elapsed(secs * 1000));
+    let duration = (!streaming).then_some(secs).flatten().filter(|&secs| secs > 0).map(|secs| crate::turns::elapsed(secs * 1000));
     let label = match (streaming, heading.as_deref(), duration.as_deref()) {
         (true, Some(head), _) => format!("{} {head}", opencode_i18n::t!("ui.sessionTurn.status.thinking")),
         (true, None, _) => opencode_i18n::t!("ui.sessionTurn.status.thinking").to_string(),
@@ -312,7 +312,6 @@ pub fn markdown_styled_wrap<S: TimelineHost, H: rune_kit::markdown::HighlightIte
     let mut md = Markdown::new(md_src)
         .style(style)
         .highlights(highlights)
-        .reveal(fade)
         .streaming(streaming)
         .selectable(true)
         .scroll_wide(true)
@@ -360,6 +359,11 @@ pub fn markdown_styled_wrap<S: TimelineHost, H: rune_kit::markdown::HighlightIte
                 false => tips.iter().find(|(l, _)| l == url).map(|(_, t)| t.clone()).or_else(|| S::reply_link_help(url)),
             }
         });
+    // Leave `Markdown::new`'s `-1.0` sentinel untouched when `fade <= 0.0` so settled
+    // replies never register word-reveal state (`rune-kit/src/markdown/render/inline.rs:247`).
+    if fade > 0.0 {
+        md = md.reveal(fade);
+    }
     if let Some(overrides) = code_wrap.overrides {
         let scope = code_wrap.scope;
         let mut scoped: Vec<(&str, bool)> = overrides
