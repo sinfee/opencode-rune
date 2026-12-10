@@ -19,6 +19,8 @@
 //! - [`set_locale`] switches every later lookup; [`detect`] picks the locale for the system's
 //!   languages, as Desktop does when no language is chosen.
 
+#![forbid(unsafe_code)]
+
 include!(concat!(env!("OUT_DIR"), "/i18n.rs"));
 
 #[cfg(bundle_assets)]
@@ -114,6 +116,23 @@ pub fn lookup_plural(key: &str, count: u64) -> Option<&'static str> {
 /// The current locale.
 pub fn locale() -> LocaleInfo {
     I18N.info()
+}
+
+/// Approximate heap bytes retained by dynamically loaded locale tables (`0` when all locales are
+/// embedded in static `.rodata`).
+pub fn estimated_bytes() -> usize {
+    #[cfg(bundle_assets)]
+    {
+        bundle::estimated_bytes()
+    }
+    #[cfg(all(not(bundle_assets), target_arch = "wasm32"))]
+    {
+        web::estimated_bytes()
+    }
+    #[cfg(all(not(bundle_assets), not(target_arch = "wasm32")))]
+    {
+        0
+    }
 }
 
 /// Every locale, in the order Desktop's Language setting lists them.

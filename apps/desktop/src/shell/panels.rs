@@ -18,8 +18,17 @@ use session_view::palette::Pal;
 use crate::{App, Route};
 
 pub(crate) static SIDE: Slot<SideState> = Slot::new();
+
+/// Non-resize structural version of `SIDE`: advances on every non-resize `get_mut(&SIDE)`
+/// call and stays constant across pure width/height `step_resize_drag` frames.
+#[inline]
+pub(crate) fn structural_version(app: &App) -> (u64, u64) {
+    let slots = &app.kernel.slots;
+    (slots.cell_id(&SIDE), slots.version(&SIDE).wrapping_sub(slots.untracked(&SIDE).resize_only_bumps()))
+}
+
 #[derive(Clone, Copy)]
-enum PollSurfaces { Off, Empty, Ready((u32, u64), u64) }
+enum PollSurfaces { Off, Empty, Ready((u64, u64), u64) }
 thread_local! {
     static POLL_SURFACES: std::cell::Cell<PollSurfaces> = const { std::cell::Cell::new(PollSurfaces::Off) };
 }
@@ -34,15 +43,15 @@ impl PanelsHost for App {
     }
 
     fn session_directory(&self, sid: &str) -> Option<&str> {
-        self.session(sid).map(|s| s.directory.as_str())
+        self.session_untracked(sid).map(|s| s.directory.as_str())
     }
 
     fn session_project_id(&self, sid: &str) -> String {
-        match self.session(sid) {
+        match self.session_untracked(sid) {
             Some(info) => self
                 .project_for_session(info)
                 .map(|p| p.id.clone())
-                .or_else(|| (!info.project.is_empty() && info.project != "global").then(|| info.project.clone()))
+                .or_else(|| (!info.project.is_empty() && info.project != "global").then(|| info.project.as_str().to_owned()))
                 .unwrap_or_default(),
             None => String::new(),
         }
@@ -66,6 +75,21 @@ impl PanelsHost for App {
 
     fn sidebar_shown_w(&self) -> f32 {
         App::sidebar_shown_w(self)
+    }
+
+    fn sidebar_resizing(&self) -> bool {
+        let dragging = matches!(
+            rune::Tracked::untracked(&self.gestures.sidebar_drag),
+            crate::view::sidebar::Resize::Dragging(_)
+        );
+        if dragging {
+            let _ = &*self.gestures.sidebar_drag;
+        }
+        dragging
+    }
+
+    fn needs_drag_bucket_commits(&self, pane: SessionPane) -> bool {
+        crate::plugin_host::ui::panels::needs_drag_bucket_commits(self, pane)
     }
 
     fn dock_placement(&self) -> DockPlacement {
@@ -129,8 +153,8 @@ impl PanelsHost for App {
         crate::keymap::command_strokes(self, id)
     }
 
-    fn resolve_closed_icon(&self, key: &str, name: Option<&str>) -> &'static rune::Icon {
-        let Some(name) = name else { return opencode_feature_panels::icon_by_name(None) };
+    fn resolve_closed_icon(&self, key: &str, name: Option<&str>) -> rune::IconSource {
+        let Some(name) = name else { return opencode_feature_panels::icon_by_name(None).into() };
         let plugin = key.split_once(':').map_or("", |(p, _)| p);
         crate::plugin_host::icons::resolve(plugin, name)
     }
@@ -148,114 +172,110 @@ impl PanelsHost for App {
     }
 
     fn panel_tabs_stamp(&self) -> u64 {
+        use crate::plugin_host::ui::{panel_cache::{ListedKeyRef, deps_may_reenter}, surfaces::stamp_surface_deps};
         use rune::Tracked;
-        let slots = &self.kernel.slots;
-        let mut h = DefaultHasher::new();
-        let active_sid = self.active_session_id();
-        let panel_sid = active_sid.map(|id| self.panel_root(id));
-        let plugins = Tracked::untracked(&self.plugins);
-        let side_ver = (slots.cell_id(&SIDE), slots.version(&SIDE));
+        let (slots, mut h, active_sid) = (&self.kernel.slots, DefaultHasher::new(), self.active_session_id());
+        let (panel_sid, plugins) = (active_sid.map(|id| self.panel_root(id)), Tracked::untracked(&self.plugins));
+        let (side_ver, side_struct) = ((slots.cell_id(&SIDE), slots.version(&SIDE)), structural_version(self));
         let unlisted = matches!(*Tracked::untracked(&self.source), crate::Source::Live { .. })
             && active_sid.is_some_and(|id| self.session_directory(id).is_none_or(str::is_empty));
-        let has_transient = !unlisted && panel_sid.and_then(|sid| slots.untracked(&SIDE).sessions.get(sid)).is_some_and(|st| {
-            st.tab_state.tabs.all.iter().any(|k| plugins.listed().any(|(_, p)| {
-                k.strip_prefix(p.manifest.id.as_str()).is_some_and(|r| r.starts_with(':'))
-                    && p.half.contribs.borrow().panels.iter().any(|c| c.spec.transient == Some(true))
-            }))
-        });
-        if !has_transient {
-            // Only `rekey_plugin` can run without transient stored tabs (or while unlisted).
-            (0u8, panel_sid, active_sid, unlisted, side_ver, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch()).hash(&mut h);
-            for (_, p) in plugins.listed() {
-                let c = p.half.contribs.borrow();
-                if !c.panels.is_empty() || c.menu_items.iter().any(|m| m.spec.menu == opencode_plugin_spec::MenuName::SessionPanel) {
-                    (p.manifest.id.as_str(), c.panels.iter().any(|q| q.spec.transient == Some(true))).hash(&mut h);
-                }
-            }
-            return h.finish();
-        }
-        (1u8, panel_sid, active_sid).hash(&mut h);
-        crate::servers::runtime::active(self).hash(&mut h);
-        let server_base = match Tracked::untracked(&self.source) {
-            crate::Source::Live { server, allow_send, .. } => {
-                (true, server.base.as_str(), server.is_local(), *allow_send).hash(&mut h);
-                server.base.as_str()
-            }
-            crate::Source::Fixture => { (false, "", false, false).hash(&mut h); "fixture" }
+        let st = panel_sid.and_then(|sid| slots.untracked(&SIDE).sessions.get(sid));
+        let owns_key = |ts: &tabs::SessionTabState, pid: &str| {
+            let (m, t) = (|k: &str| k.strip_prefix(pid).is_some_and(|r| r.starts_with(':')), &ts.tabs);
+            t.all.iter().any(|k| m(k)) || t.active.as_deref().is_some_and(m)
+                || t.selected.values().any(|k| m(k)) || t.panes.keys().any(|k| m(k)) || ts.preview.as_deref().is_some_and(m)
         };
-        if let Some(sid) = panel_sid {
-            let key_len = server_base.len().saturating_add(1).saturating_add(sid.len());
-            let ws = slots.untracked(&crate::terminal::TERMINAL).workspaces.iter().find_map(|(k, ws)| {
-                (k.len() == key_len && k.as_bytes().get(server_base.len()) == Some(&0) && k.starts_with(server_base) && k.ends_with(sid)).then_some(ws)
-            });
-            match ws {
-                Some(ws) => {
-                    (1u8, &ws.active, &ws.failure, ws.tabs.len()).hash(&mut h);
-                    ws.tabs.iter().for_each(|t| (&t.id, &t.title, t.title_number).hash(&mut h));
-                }
-                None => 0u8.hash(&mut h),
+        let has_transient = !unlisted && st.is_some_and(|st| plugins.listed().any(|(_, p)| {
+            p.running() && owns_key(&st.tab_state, &p.manifest.id) && p.half.contribs.borrow().panels.iter().any(|c| c.spec.transient == Some(true))
+        }));
+        let sid_meta = |sid: Option<&str>| sid.and_then(|id| self.session_untracked(id)).map(|i| (i.directory.as_str(), i.project.as_str()));
+        (has_transient, crate::servers::runtime::active(self), panel_sid, active_sid, unlisted, (sid_meta(active_sid), sid_meta(panel_sid)), side_struct, Tracked::id(&self.plugins), Tracked::version(&self.plugins), crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()).hash(&mut h);
+        for (_, p) in plugins.listed() {
+            let c = p.half.contribs.borrow();
+            if !c.panels.is_empty() || c.menu_items.iter().any(|m| m.spec.menu == opencode_plugin_spec::MenuName::SessionPanel) {
+                (p.manifest.id.as_str(), p.running(), p.half.adopted_vm.get(), c.panels.iter().any(|q| q.spec.transient == Some(true))).hash(&mut h);
             }
         }
-        let pa_len = plugins.panel_answers.borrow().len();
-        let sv = crate::plugin_host::surfaces_version(self);
+        if !has_transient { return h.finish(); }
+        // Fast path: stamp cached `panel_listed` deps of transient plugins owning a stored key,
+        // avoiding `surfaces_version` and coarse `transcripts`/cost churn on streaming frames.
+        if let (Some(view_sid), Some(st)) = (active_sid, st) {
+            let (mut fast, mut ok) = (h.clone(), true);
+            1u8.hash(&mut fast);
+            'plugins: for (_, p) in plugins.listed() {
+                let pid = p.manifest.id.as_str();
+                if !owns_key(&st.tab_state, pid) { continue; }
+                let Some(script) = p.running().then(|| p.adopted_script()).flatten() else {
+                    if p.half.contribs.borrow().panels.iter().any(|q| q.spec.transient == Some(true)) { (0u8, pid).hash(&mut fast); }
+                    continue;
+                };
+                let (mut list_panels, mut list_len, mut open_buf, mut open_len) = ([([0u8; 64], 0usize); 4], 0usize, [""; 32], 0usize);
+                let sver = p.half.surface_version(Some(script));
+                {
+                    let c = p.half.contribs.borrow();
+                    if !c.panels.iter().any(|q| q.spec.transient == Some(true)) { continue; }
+                    (1u8, pid, sver).hash(&mut fast);
+                    for q in &c.panels {
+                        if q.f("enabled").is_some() { ok = false; break 'plugins; }
+                        if q.f("list").is_none() { (2u8, q.spec.id.as_str(), q.spec.enabled != Some(false)).hash(&mut fast); continue; }
+                        if q.spec.enabled == Some(false) { (3u8, q.spec.id.as_str()).hash(&mut fast); continue; }
+                        let b = q.spec.id.as_bytes();
+                        if list_len == list_panels.len() || b.len() > 64 { ok = false; break 'plugins; }
+                        list_panels[list_len].0[..b.len()].copy_from_slice(b);
+                        list_panels[list_len].1 = b.len();
+                        list_len += 1;
+                    }
+                    for k in st.tab_state.tabs.all.iter().filter(|_| list_len > 0) {
+                        let Some(kid) = k.strip_prefix(pid).and_then(|r| r.strip_prefix(':')) else { continue };
+                        if c.panels.iter().any(|q| q.f("list").is_none() && q.spec.id == kid) { continue; }
+                        if open_len == open_buf.len() { ok = false; break 'plugins; }
+                        open_buf[open_len] = kid;
+                        open_len += 1;
+                    }
+                }
+                if list_len > 0 && open_len > 0 {
+                    let mut ah = DefaultHasher::new();
+                    (sver, &open_buf[..open_len]).hash(&mut ah);
+                    let (asked, map) = (ah.finish(), plugins.panel_listed.borrow());
+                    for (buf, len) in &list_panels[..list_len] {
+                        let Ok(panel_id) = std::str::from_utf8(&buf[..*len]) else { ok = false; break 'plugins };
+                        let Some(entry) = map.get(&(pid, panel_id, view_sid) as &dyn ListedKeyRef) else { ok = false; break 'plugins };
+                        if entry.asked != asked || deps_may_reenter(&entry.reads) { ok = false; break 'plugins; }
+                        let cur = stamp_surface_deps(self, plugins, &entry.reads);
+                        (panel_id, asked, cur, cur == entry.read).hash(&mut fast);
+                    }
+                }
+            }
+            if ok { return fast.finish(); }
+        }
+        2u8.hash(&mut h);
+        match Tracked::untracked(&self.source) {
+            crate::Source::Live { server, allow_send, .. } => (true, server.base.as_str(), server.is_local(), *allow_send).hash(&mut h),
+            crate::Source::Fixture => (false, "", false, false).hash(&mut h),
+        }
+        let (pa_len, sv) = (plugins.panel_answers.borrow().len(), crate::plugin_host::surfaces_version(self));
         if !matches!(POLL_SURFACES.get(), PollSurfaces::Off) && plugins.panel_answers.borrow().len() == pa_len {
             POLL_SURFACES.set(PollSurfaces::Ready(side_ver, sv));
         }
-        let pickers = self.composer_ext.pickers.catalog_untracked();
-        (sv, opencode_i18n::I18N.locale(), crate::plugin_host::services::servers_version(self), crate::updater::revision_untracked(self), pickers.models.len(), pickers.limits.len(), pickers.paid.len()).hash(&mut h);
-        [
-            side_ver, (Tracked::id(&self.workspace_panes.browser), Tracked::version(&self.workspace_panes.browser)),
-            (slots.cell_id(&crate::files::FILES), slots.version(&crate::files::FILES)), (slots.cell_id(&crate::review::REVIEW), slots.version(&crate::review::REVIEW)),
-            (slots.cell_id(&crate::line_comments::LINE_COMMENTS), slots.version(&crate::line_comments::LINE_COMMENTS)), (slots.cell_id(&crate::new_worktree::NEW_WORKTREE), slots.version(&crate::new_worktree::NEW_WORKTREE)),
-            (Tracked::id(&self.diag.debug), Tracked::version(&self.diag.debug)), (Tracked::id(&self.sessions), Tracked::version(&self.sessions)),
+        (sv, opencode_i18n::I18N.locale(), self.narrow(), crate::plugin_host::services::servers_version(self),
+            crate::updater::revision_untracked(self), crate::session_cost::sessions_structural_version(self),
+            (Tracked::id(&self.workspace_panes.browser), Tracked::version(&self.workspace_panes.browser)),
             (Tracked::id(&self.projects), Tracked::version(&self.projects)), (Tracked::id(&self.running), Tracked::version(&self.running)),
-            (Tracked::id(&self.inboxes), Tracked::version(&self.inboxes)), (Tracked::id(&self.context_windows), Tracked::version(&self.context_windows)),
-            (Tracked::id(&self.transcripts), Tracked::version(&self.transcripts)), (Tracked::id(&self.settings), Tracked::version(&self.settings)),
-            (Tracked::id(&self.plugins), Tracked::version(&self.plugins)), (Tracked::id(&self.layout), Tracked::version(&self.layout)),
-            (Tracked::id(&self.workspace_panes.panel_sidebar), Tracked::version(&self.workspace_panes.panel_sidebar)), (Tracked::id(&self.default_dir), Tracked::version(&self.default_dir)),
-        ].hash(&mut h);
+            (Tracked::id(&self.inboxes), Tracked::version(&self.inboxes)), (Tracked::id(&self.settings), Tracked::version(&self.settings)),
+            (Tracked::id(&self.default_dir), Tracked::version(&self.default_dir))).hash(&mut h);
         h.finish()
     }
 
-    fn panel_providers(&self) -> Vec<PanelRegistration> {
-        crate::plugin_host::panels::providers(self)
-    }
-
-    fn panel_list(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelTabDesc> {
-        crate::plugin_host::panels::list(self, ctx)
-    }
-
-    fn panel_render(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> El {
-        crate::plugin_host::panels::render(self, p, ctx)
-    }
-
-    fn panel_is_wide(&self, plugin: &str) -> bool {
-        crate::plugin_host::panels::wide(self, plugin)
-    }
-
-    fn panel_launchers(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelLauncherDesc> {
-        crate::plugin_host::panels::launchers(self, ctx)
-    }
-
-    fn open_panel_entry(&mut self, plugin: &str, id: &str, pane: SessionPane, tx: &mut Tx) {
-        crate::plugin_host::panels::open_entry(self, plugin, id, pane, tx);
-    }
-
-    fn ensure_panel_plugin(&mut self, plugin: &str) {
-        crate::plugin_host::ensure_plugin_running(self, plugin);
-    }
-
-    fn hover_panel_entry(&mut self, plugin: &str, id: &str, tx: &mut Tx) {
-        crate::plugin_host::panels::hover_entry(self, plugin, id, tx);
-    }
-
-    fn panel_focused(&mut self, plugin: &str, session: &str, tab: &str, restored: bool) {
-        crate::plugin_host::panels::focused(self, plugin, session, tab, restored);
-    }
-
-    fn panel_closed(&mut self, plugin: &str, session: &str, tab: &str, tx: &mut Tx) {
-        crate::plugin_host::panels::closed(self, plugin, session, tab, tx);
-    }
+    fn panel_providers(&self) -> Vec<PanelRegistration> { crate::plugin_host::panels::providers(self) }
+    fn panel_list(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelTabDesc> { crate::plugin_host::panels::list(self, ctx) }
+    fn panel_render(&self, p: &Pal, ctx: &PanelViewCtx<'_>) -> El { crate::plugin_host::panels::render(self, p, ctx) }
+    fn panel_is_wide(&self, plugin: &str) -> bool { crate::plugin_host::panels::wide(self, plugin) }
+    fn panel_launchers(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelLauncherDesc> { crate::plugin_host::panels::launchers(self, ctx) }
+    fn open_panel_entry(&mut self, plugin: &str, id: &str, pane: SessionPane, tx: &mut Tx) { crate::plugin_host::panels::open_entry(self, plugin, id, pane, tx); }
+    fn ensure_panel_plugin(&mut self, plugin: &str) { crate::plugin_host::ensure_plugin_running(self, plugin); }
+    fn hover_panel_entry(&mut self, plugin: &str, id: &str, tx: &mut Tx) { crate::plugin_host::panels::hover_entry(self, plugin, id, tx); }
+    fn panel_focused(&mut self, plugin: &str, session: &str, tab: &str, restored: bool) { crate::plugin_host::panels::focused(self, plugin, session, tab, restored); }
+    fn panel_closed(&mut self, plugin: &str, session: &str, tab: &str, tx: &mut Tx) { crate::plugin_host::panels::closed(self, plugin, session, tab, tx); }
 
     fn panel_closed_info(&self, plugin: &str, session: &str, tab: &PanelTabDesc) -> ClosedTabInfo {
         crate::plugin_host::panels::closed_info(self, plugin, session, tab)
@@ -292,6 +312,10 @@ impl PanelsHost for App {
         crate::plugin_host::dormant::wake_launchers(self)
     }
 
+    fn wake_pane_plugins(&mut self, session_id: &str, bottom: bool) {
+        crate::plugin_host::dormant::wake_for_pane(self, session_id, bottom);
+    }
+
     fn handle_panel_ime(&mut self, ime: &Ime) -> bool {
         crate::plugin_host::native::on_ime(self, ime)
     }
@@ -325,6 +349,7 @@ impl PanelsHost for App {
             if let Some(ws) = files.sessions.get_mut(session_id) {
                 ws.close_file(&path);
             }
+            crate::surfaces::files::pdf::close_preview(self, session_id, &path);
             crate::files::watch::unwatch(self, session_id, &path);
         }
     }
@@ -408,8 +433,8 @@ impl App {
         bottom_stored_open(self)
     }
 
-    pub fn show_pane_tab(&mut self, tx: &mut Tx, show: impl FnOnce(&mut Self)) {
-        show_pane_tab(self, tx, show);
+    pub fn show_pane_tab<R>(&mut self, tx: &mut Tx, show: impl FnOnce(&mut Self) -> R) -> R {
+        show_pane_tab(self, tx, show)
     }
 
     pub fn session_side(&self, session_id: &str) -> Option<&SessionSideState> {
@@ -455,6 +480,7 @@ impl App {
         let was_open = self.side_open();
         toggle_side_region(self, tx);
         if !was_open
+            && self.side_open()
             && self.is_review_active()
             && let Some(sid) = self.active_session_id().map(str::to_owned)
         {
@@ -627,7 +653,7 @@ impl App {
 
 /// Last observed `(base_stamp, transcript_stamp)` read by `plugin_host::services::watch::fire_watched`.
 #[derive(Default)]
-struct PluginWatchedStamp(std::cell::Cell<Option<(u64, (u32, u64))>>);
+struct PluginWatchedStamp(std::cell::Cell<Option<(u64, (u64, u64))>>);
 
 static PLUGIN_WATCHED_STAMP: Slot<PluginWatchedStamp> = Slot::new();
 
@@ -638,10 +664,10 @@ static PLUGIN_WATCHED_STAMP: Slot<PluginWatchedStamp> = Slot::new();
 /// `Store.*.Changed`, `Diff.*.Changed`, and `Contracts.*.Changed`.
 fn plugin_watched_stamp(app: &App) -> u64 {
     use rune::Tracked;
-    let stamp = |cell_id: u32, cell_ver: u64| (cell_id, cell_ver);
+    let stamp = |cell_id: u64, cell_ver: u64| (cell_id, cell_ver);
     let slots = &app.kernel.slots;
     let mut h = DefaultHasher::new();
-    crate::servers::runtime::active(app).hash(&mut h);
+    (Tracked::id(app.checkout.tracked()), app.checkout.version()).hash(&mut h);
     [
         stamp(Tracked::id(&app.sessions), Tracked::version(&app.sessions)),
         stamp(Tracked::id(&app.projects), Tracked::version(&app.projects)),
@@ -667,11 +693,10 @@ fn plugin_watched_stamp(app: &App) -> u64 {
         crate::Source::Live { server, .. } => (true, server.base.as_str()).hash(&mut h),
         crate::Source::Fixture => (false, "").hash(&mut h),
     }
-    let p = crate::palette::pal(app.plugins.dark.get());
     (
-        p.theme,
-        p.generation,
-        p.dark,
+        crate::themes::active(),
+        crate::themes::generation(),
+        app.plugins.dark.get(),
         opencode_i18n::I18N.locale(),
         crate::plugin_host::services::servers_version(app),
         app.plugins.window_blurred.get(),
@@ -682,13 +707,17 @@ fn plugin_watched_stamp(app: &App) -> u64 {
         .hash(&mut h);
     // Editor focus can change through interior mutability (`editors::{focus,blur}`) before
     // `requests::carry_out` bumps the plugin epoch; XOR makes the hash order-independent.
-    let mut editor_focus = 0u64;
-    for (key, edit) in app.plugins.editors.borrow().iter() {
-        let mut eh = DefaultHasher::new();
-        (key, edit.focused).hash(&mut eh);
-        editor_focus ^= eh.finish();
+    let editors = app.plugins.editors.borrow();
+    if !editors.is_empty() {
+        let mut editor_focus = 0u64;
+        for (key, edit) in editors.iter() {
+            let mut eh = DefaultHasher::new();
+            (key, edit.focused).hash(&mut eh);
+            editor_focus ^= eh.finish();
+        }
+        editor_focus.hash(&mut h);
     }
-    editor_focus.hash(&mut h);
+    drop(editors);
     // Lazily created signals (`Store`, `Contracts`, `editor`, `Browser.Changed`) register via
     // `RefCell` without bumping `epoch()`; hashing each plugin's signal count ensures
     // `fire_watched` baselines new signals before their first real mutation arrives.
@@ -727,13 +756,11 @@ impl Feature<App> for PanelsFeature {
     }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
-        builder
-            .register_slot(&SIDE)
-            .register_slot(&PLUGIN_WATCHED_STAMP);
+        builder.register_slot(&SIDE).register_slot(&PLUGIN_WATCHED_STAMP).register_slot(&crate::session_cost::COST_BUMPS);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.panel_menus")
                 .with_render(crate::overlays::layer::FLOATING_CHROME, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     view::context_menus(s, p)
                 })
                 .above("overlay.line_comment_toolbar"),
@@ -741,7 +768,7 @@ impl Feature<App> for PanelsFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.panel_drag")
                 .with_render(crate::overlays::layer::FLOATING_CHROME, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     drag::layer(s, p).into_iter().collect()
                 })
                 .above("overlay.panel_menus"),
@@ -755,7 +782,7 @@ impl Feature<App> for PanelsFeature {
                 |s, tx| s.toggle_side_region(tx),
             )
             .bind_id(Bind::SideToggle.id())
-            .when(App::in_root_session),
+            .when(|s| s.in_root_session() && !s.narrow()),
         );
         focus::register(builder);
         builder.schedule(crate::tick::stage::REACT_PANELS, "panels.poll", |s, _, tx| {

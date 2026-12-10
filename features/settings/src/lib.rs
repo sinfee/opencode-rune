@@ -11,15 +11,14 @@
 #![forbid(unsafe_code)]
 
 pub mod host;
-mod interface_mode;
 mod mode_card;
-mod navigation_mode;
 pub mod new_navigation;
 pub mod row_layout;
 pub mod jobs;
 pub mod pages;
 mod rows;
 pub use rows::*;
+pub mod preferences;
 pub mod prefs;
 pub mod search;
 pub mod shell;
@@ -36,6 +35,7 @@ pub use host::{
     build_version, configure,
 };
 pub use jobs::{SettingsJob, SettingsReply, SettingsRequest, apply_reply, execute_request};
+pub use preferences::{PreferenceKey, PreferenceRow};
 pub use prefs::{BackgroundActivity, Choice, FileLinks, FollowUp, Navigation, Organize, QuestionSubmitKey, SOUNDS, Sounds, StartIn, TabGrouping, TimelineWidth, TitlebarPosition, Worktree};
 pub use types::{
     CODE_FONTS, DockPlacement, Font, NotifyKind, NotifyKinds, ReduceMotion, Scheme, TERMINAL_FONTS, TabLayout, TerminalMarkShell, TextRenderer, UI_FONTS, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN,
@@ -112,7 +112,7 @@ pub struct Settings {
     pub smooth_timeline: Option<bool>,
     /// High-readability timeline (`readability`, default false): calibrated contrast, prose measure, and tuned typography.
     pub readability: Option<bool>,
-    /// Experimental › Styled menus (`styledMenus`, macOS, default false): draw in-window `menu-v2`
+    /// Experimental › Styled menus (`styledMenus`, macOS, default true): draw in-window `menu-v2`
     /// popups instead of native `NSMenu`s.
     pub styled_menus: Option<bool>,
     /// Experimental › Snooze tabs (`snoozeTabs`, Rune's own, off by default): a tab's menu puts it
@@ -120,6 +120,16 @@ pub struct Settings {
     pub snooze_tabs: Option<bool>,
     /// Flatten Code Mode scripts into native rows (`newCodeModeTimeline`, `opencode#67515`).
     pub new_code_mode_timeline: Option<bool>,
+    /// Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
+    pub transcript_media: Option<bool>,
+    /// Experimental › Model favorites preset menu (`general.modelPresets`, `opencode#69456`).
+    pub model_presets: Option<bool>,
+    /// Experimental › Model roles (`general.modelRoles`, `opencode#69420`): dedicated Settings ›
+    /// Roles page for assigning models to subagents and background tasks.
+    pub model_roles: Option<bool>,
+    /// Experimental › Timeline icon tiles (`timelineTiles`, default false): unified 22 pt outline
+    /// tiles and corner status pips for standalone subagent, script, shell, and notice rows.
+    pub timeline_tiles: Option<bool>,
     /// macOS: Option in the terminal is Meta (Esc and the key, for a shell's word motions) instead
     /// of typing the layout's character. Off by default.
     pub terminal_option_meta: bool,
@@ -216,6 +226,10 @@ impl Default for Settings {
             styled_menus: None,
             snooze_tabs: None,
             new_code_mode_timeline: None,
+            transcript_media: None,
+            model_presets: None,
+            model_roles: None,
+            timeline_tiles: None,
             terminal_option_meta: false,
             terminal_marks: Vec::new(),
             language: None,
@@ -256,13 +270,17 @@ impl Settings {
             m.insert("keepServiceRunning".into(), json!(self.keep_service_running));
             m.insert("backgroundNoticeShown".into(), json!(self.background_notice_shown));
             if let Some(on) = self.tab_groups { m.insert("tabGroups".into(), json!(on)); }
-        if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
+            if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
             if let Some(on) = self.sidebar_sections { m.insert("sidebarSections".into(), json!(on)); }
             if let Some(on) = self.smooth_timeline { m.insert("smoothTimelineV2".into(), json!(on)); }
             if let Some(on) = self.readability { m.insert("readability".into(), json!(on)); }
             if let Some(on) = self.styled_menus { m.insert("styledMenus".into(), json!(on)); }
             if let Some(on) = self.snooze_tabs { m.insert("snoozeTabs".into(), json!(on)); }
             if let Some(on) = self.new_code_mode_timeline { m.insert("newCodeModeTimeline".into(), json!(on)); }
+            if let Some(on) = self.transcript_media { m.insert("transcriptMedia".into(), json!(on)); }
+            if let Some(on) = self.model_presets { m.insert("modelPresets".into(), json!(if on { "group" } else { "off" })); }
+            if let Some(on) = self.model_roles { m.insert("modelRoles".into(), json!(on)); }
+            if let Some(on) = self.timeline_tiles { m.insert("timelineTiles".into(), json!(on)); }
         }
         v
     }
@@ -368,6 +386,10 @@ impl Settings {
             styled_menus: v["styledMenus"].as_bool(),
             snooze_tabs: v["snoozeTabs"].as_bool(),
             new_code_mode_timeline: v["newCodeModeTimeline"].as_bool(),
+            transcript_media: v["transcriptMedia"].as_bool(),
+            model_presets: v["modelPresets"].as_str().map(|s| s != "off").or_else(|| v["modelPresets"].as_bool()),
+            model_roles: v["modelRoles"].as_bool(),
+            timeline_tiles: v["timelineTiles"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
             terminal_marks: v["terminal"]["marks"]
                 .as_array()
@@ -478,6 +500,78 @@ impl Settings {
         format!("{}", (zoom * 100.0).round() as i32)
     }
 
+    /// Formats Desktop's `ScopedKey.from(scope, projectID)` (`scope\0projectID`,
+    /// `packages/app/src/runtime/server/scope.ts:11-24`). Returns `None` when either component is
+    /// empty or contains an embedded `\0` so a remote-supplied project ID can never select or
+    /// overwrite another scope's stored entry.
+    pub fn scoped_project_key(scope: &str, project_id: &str) -> Option<String> {
+        if scope.is_empty() || project_id.is_empty() || scope.contains('\0') || project_id.contains('\0') {
+            return None;
+        }
+        Some(format!("{scope}\0{project_id}"))
+    }
+
+    /// Reads a per-project auto-accept override for `(scope, project_id)`
+    /// (`packages/app/src/settings/model.tsx:50-53,700-721`).
+    /// - Rejects IDs containing `\0` (fail-closed: returns `Some(false)` if malformed).
+    /// - On `"local"`, falls back to any legacy bare `project_id` entry.
+    /// - On remotes, preserves a legacy bare `false` (explicit denial from pre-scoped Rune)
+    ///   while **never** extending a legacy bare `true` grant to a remote server.
+    pub fn project_auto_accept_for(&self, scope: &str, project_id: &str) -> Option<bool> {
+        let scoped = Self::scoped_project_key(scope, project_id)?;
+        if let Some(&on) = self.project_auto_accept.get(&scoped) {
+            return Some(on);
+        }
+        match self.project_auto_accept.get(project_id).copied() {
+            Some(v) if scope == "local" => Some(v),
+            Some(false) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Writes or clears a per-project auto-accept override under its scoped key. Rejects empty or
+    /// NUL-containing IDs. On `"local"`, removes any legacy bare `project_id` entry; on remotes,
+    /// clears a legacy bare `false` only when explicitly overwritten via scoped entry.
+    pub fn set_project_auto_accept_for(&mut self, scope: &str, project_id: &str, on: Option<bool>) {
+        let Some(scoped) = Self::scoped_project_key(scope, project_id) else { return };
+        match on {
+            Some(v) => {
+                self.project_auto_accept.insert(scoped, v);
+            }
+            None => {
+                self.project_auto_accept.remove(&scoped);
+            }
+        }
+        // Only remove a legacy bare `true` grant; preserve a legacy bare `false` denial so
+        // editing local overrides never silently unlocks auto-approve on a remote server.
+        // Scoped `"local\0<id>"` shadows the bare key on local reads.
+        if scope == "local" && self.project_auto_accept.get(project_id) == Some(&true) {
+            self.project_auto_accept.remove(project_id);
+        }
+    }
+
+    /// Reads `workspaces.lastUsed` for `(scope, project_id)` (`settings/model.tsx:737-745`),
+    /// falling back to a legacy bare key only on `"local"`.
+    pub fn last_used_for(&self, scope: &str, project_id: &str) -> Option<&str> {
+        let scoped = Self::scoped_project_key(scope, project_id)?;
+        if let Some(v) = self.last_used.get(&scoped) {
+            return Some(v.as_str());
+        }
+        if scope == "local" {
+            return self.last_used.get(project_id).map(String::as_str);
+        }
+        None
+    }
+
+    /// Writes `workspaces.lastUsed` under its scoped key, clearing any legacy bare local key.
+    pub fn set_last_used_for(&mut self, scope: &str, project_id: &str, place: String) {
+        let Some(scoped) = Self::scoped_project_key(scope, project_id) else { return };
+        self.last_used.insert(scoped, place);
+        if scope == "local" {
+            self.last_used.remove(project_id);
+        }
+    }
+
     /// Whether the window resolves to dark mode given system contrast window colour and dark flag.
     pub fn is_dark(&self, system_contrast_window: Option<Color>, system_dark: bool) -> bool {
         if let Some(window) = system_contrast_window {
@@ -559,7 +653,12 @@ fn open_settings_inner(host: &mut dyn SettingsHost, page: pages::Page, return_fo
     if !was_open {
         host.on_overlay_opened(OVERLAY_ID, return_focus);
     }
+    let about = page == pages::Page::About;
     pages::show_page(host, page);
+    if about {
+        let now = host.clock();
+        host.settings_pages_mut().wordmark.activate(true, now);
+    }
 }
 
 /// Closes Settings, clears search / capture / focus, and notifies `OverlayStack` (no-op in a Settings window).
@@ -568,10 +667,18 @@ pub fn close_settings(host: &mut dyn SettingsHost) {
     let was_open = host.settings_open();
     host.set_settings_open(false);
     search::clear(host);
+    let now = host.clock();
+    host.settings_pages_mut().wordmark.activate(false, now);
     host.settings_pages_mut().shortcuts.capture = pages::shortcuts::Capture::Idle;
     host.settings_pages_mut().models_reveal = pages::models::Reveal::Idle;
     host.settings_pages_mut().console_expanded = false;
     pages::go_usage::close(host);
+    if was_open && host.settings_pages().page == pages::Page::Appearance {
+        pages::appearance::commit_terminal_font_on_leave(host);
+    }
+    if was_open && host.settings_pages().page == pages::Page::General {
+        pages::sidebar_nav::commit_show_days_on_leave(host);
+    }
     pages::theme_picker::dispose(host);
     host.settings_pages_mut().blur_fields();
     if was_open { host.on_overlay_closed(OVERLAY_ID); }
@@ -605,10 +712,6 @@ pub fn set_show_agent(host: &mut dyn SettingsHost, on: bool) {
 
 pub fn set_fold_user(host: &mut dyn SettingsHost, on: bool) {
     change_settings(host, |s| s.fold_user = on);
-}
-
-pub fn set_notify(host: &mut dyn SettingsHost, kind: NotifyKind, on: bool) {
-    change_settings(host, |s| s.notify.set(kind, on));
 }
 
 pub fn set_scheme(host: &mut dyn SettingsHost, scheme: Scheme, tx: &mut Tx) {

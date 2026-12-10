@@ -18,6 +18,45 @@ pub(crate) static SHELLS: Slot<Shells> = Slot::new();
 /// Whole-second elapsed-time clock for the open activity panel, isolated from [`SHELLS`] so
 /// 1-second ticks dirty only the open activity overlay, never the timeline or capsule (`ours.md` §3.2).
 pub(crate) static ACTIVITY_CLOCK: Slot<i64> = Slot::new();
+/// Per-server sessions whose latest live step failed or is waiting to retry over SSE, isolated
+/// from [`SHELLS`] so only the open activity panel subscribes to it.
+pub(crate) static SUBAGENT_FAILURES: Slot<SubagentFailures> = Slot::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PollStamp {
+    shells: u64,
+    route: u64,
+    running: (u64, u64),
+    sessions: (u64, u64),
+    transcripts: (u64, u64),
+    expanded: u64,
+    settings: u64,
+    checkout: u64,
+    source: (u64, u64),
+    agent_rows: u64,
+}
+
+#[derive(Default)]
+struct PollStampCell(std::cell::Cell<Option<PollStamp>>);
+
+static POLL_STAMP: Slot<PollStampCell> = Slot::new();
+
+fn poll_stamp(s: &App) -> PollStamp {
+    use rune::Tracked;
+    let slots = &s.kernel.slots;
+    PollStamp {
+        shells: slots.version(&SHELLS),
+        route: Tracked::version(&s.route),
+        running: (Tracked::id(&s.running), Tracked::version(&s.running)),
+        sessions: crate::session_cost::sessions_structural_version(s),
+        transcripts: (Tracked::id(&s.transcripts), Tracked::version(&s.transcripts)),
+        expanded: Tracked::version(&s.timeline_fx.expanded),
+        settings: Tracked::version(&s.settings),
+        checkout: s.checkout.version(),
+        source: (Tracked::id(&s.source), Tracked::version(&s.source)),
+        agent_rows: slots.version(&crate::agent_rows::AGENT_ROWS),
+    }
+}
 
 impl SubagentsHost for App {
     fn shells(&self) -> &Shells {
@@ -28,7 +67,7 @@ impl SubagentsHost for App {
         self.kernel.slots.get_mut(&SHELLS)
     }
 
-    fn host_cache_id(&self) -> (u32, u32, u32) {
+    fn host_cache_id(&self) -> (u64, u64, u64) {
         (
             self.kernel.slots.cell_id(&SHELLS),
             rune::Tracked::id(&self.running),
@@ -44,16 +83,16 @@ impl SubagentsHost for App {
         Some(rune::Tracked::version(&self.running))
     }
 
-    fn session_infos_version(&self) -> Option<u64> {
-        Some(rune::Tracked::version(&self.sessions))
+    fn session_infos_version(&self) -> Option<(u64, u64)> {
+        Some(crate::session_cost::sessions_structural_version(self))
     }
 
     fn session_info(&self, id: &str) -> Option<&SessionInfo> {
-        self.session(id)
+        self.session_untracked(id)
     }
 
     fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
+        rune::Tracked::untracked(&self.sessions)
     }
 
     fn transcript(&self, id: &str) -> Option<&Transcript> {
@@ -93,23 +132,38 @@ impl SubagentsHost for App {
     }
 
     fn subagent_model(&self, id: &str) -> Option<SubagentModel> {
-        let info = self.session(id)?;
-        let m = if !info.model.id.is_empty() {
-            info.model.clone()
+        let info = self.session_untracked(id)?;
+        let m = if let Some(m) = info.model.as_deref().filter(|m| !m.id.is_empty()) {
+            m.clone()
         } else {
             // Fall back to the last assistant message's model (`region.tsx:565-568`).
             let t = rune::Tracked::untracked(&self.transcripts).get(id)?;
             t.messages.iter().rev().find_map(|msg| match msg {
-                opencode_kit::model::Message::Assistant(a) => a.model.as_ref().filter(|m| !m.id.is_empty()).cloned(),
+                opencode_kit::model::Message::Assistant(a) => a.model.as_deref().filter(|m| !m.id.is_empty()).cloned(),
                 _ => None,
             })?
         };
         let provider = self.composer_ext.pickers.provider_label(&m);
-        let canonical = self.composer_ext.pickers.catalog.provider_integrations.get(&m.provider).map(String::as_str);
-        let provider_icon = session_view::pickers::mark::icon_for(&m.provider, canonical, Some(&m.id));
+        let provider_icon = session_view::pickers::mark::icon_for(&m.provider, None, Some(&m.id));
         let name = self.composer_ext.pickers.model_name(&m);
         let variant = (!m.variant.is_empty() && m.variant != "default").then(|| m.variant.clone());
         Some(SubagentModel { provider, provider_icon, name, variant })
+    }
+
+    fn subagent_waiting(&self, id: &str) -> bool {
+        session_view::TimelineHost::subagent_waiting(self, id)
+    }
+
+    fn subagent_failed(&self, id: &str) -> bool {
+        self.kernel.slots.get(&SUBAGENT_FAILURES).contains(self.server_scope(), id)
+    }
+
+    fn subagent_failures_untracked(&self) -> Option<&SubagentFailures> {
+        Some(self.kernel.slots.untracked(&SUBAGENT_FAILURES))
+    }
+
+    fn subagent_failures_mut(&mut self) -> Option<&mut SubagentFailures> {
+        Some(self.kernel.slots.get_mut(&SUBAGENT_FAILURES))
     }
 
     fn is_shell_console_open(&self, call: &session_view::tools::Call<'_>) -> bool {
@@ -128,12 +182,12 @@ impl SubagentsHost for App {
         if self.session(child).is_none() {
             let from = self.session(parent).cloned().unwrap_or_default();
             self.sessions.push(SessionInfo {
-                id: child.to_owned(),
-                parent: Some(parent.to_owned()),
+                id: opencode_kit::model::SharedStr::new(child),
+                parent: Some(Box::from(parent)),
                 project: from.project,
                 directory: from.directory,
-                title: title.to_owned(),
-                agent: agent.to_owned(),
+                title: Box::from(title),
+                agent: opencode_kit::model::intern_agent_opt(agent),
                 ..Default::default()
             });
             self.fetch_info(child);
@@ -268,10 +322,12 @@ impl Feature<App> for SubagentsFeature {
         );
         builder.register_slot(&SHELLS);
         builder.register_slot(&ACTIVITY_CLOCK);
+        builder.register_slot(&SUBAGENT_FAILURES);
+        builder.register_slot(&POLL_STAMP);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.subagents")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     if let crate::Route::Session { id, .. } = &*s.route
                         && let Some(panel) = panel(s, p, id)
                     {
@@ -281,7 +337,7 @@ impl Feature<App> for SubagentsFeature {
                             .w_full()
                             .h_full()
                             .transition(rune::Transition::none())
-                            .on_background_press_tx(|s: &mut App, tx: &mut Tx| {
+                            .on_background_press(|s: &mut App, tx: &mut Tx| {
                                 tx.instant();
                                 shells::set_open(s, false);
                             });
@@ -304,7 +360,15 @@ impl Feature<App> for SubagentsFeature {
             )
             .after("escape.home_menu"),
         );
-        builder.schedule(crate::tick::stage::DERIVE_TIMELINE, "subagents.shells", |s, _, tx| {
+        builder.schedule(crate::tick::stage::DERIVE_TIMELINE, "subagents.shells", |s, now, tx| {
+            let stamp = poll_stamp(s);
+            let sh = s.kernel.slots.untracked(&SHELLS);
+            let quiet = s.kernel.slots.untracked(&POLL_STAMP).0.get() == Some(stamp)
+                && sh.timers_quiet(*s.now_ms, now)
+                && !(sh.is_open() && sh.has_running_work());
+            if quiet {
+                return false;
+            }
             let changed = shells::poll(s, tx);
             let active = match &*s.route {
                 crate::Route::Session { id, .. } => Some(id.as_str()),
@@ -316,6 +380,8 @@ impl Feature<App> for SubagentsFeature {
             {
                 tx.animated();
             }
+            let after = poll_stamp(s);
+            s.kernel.slots.untracked(&POLL_STAMP).0.set(Some(after));
             changed
         });
     }

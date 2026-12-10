@@ -18,7 +18,9 @@ pub fn shared_enabled() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_kernel::{Feature, KernelBuilder};
-use rune_psychoscript::{Completer, Data};
+use opencode_plugin_runtime::bindings::{EncodeData, TypedCompleter};
+use opencode_plugin_spec::{UpdaterPhase, UpdaterState};
+use rune_psychoscript::Data;
 
 use crate::App;
 
@@ -26,60 +28,66 @@ use crate::App;
 const NO_UPDATER: &str = "No updater runs in this build";
 
 #[cfg(not(target_arch = "wasm32"))]
-fn state_to_data(view: StateView) -> Data {
-    let fields = [
-        ("phase", Data::String(view.phase.into())),
-        ("version", view.version.map_or(Data::Nil, Data::String)),
-        ("progress", view.progress.map_or(Data::Nil, Data::Number)),
-        ("error", view.error.map_or(Data::Nil, Data::String)),
-    ];
-    Data::Map(fields.into_iter().filter(|(_, v)| *v != Data::Nil).map(|(k, v)| (k.to_owned(), v)).collect())
+fn state_from_view(view: StateView) -> UpdaterState {
+    UpdaterState {
+        phase: UpdaterPhase::parse(view.phase).unwrap_or(UpdaterPhase::Error),
+        version: view.version,
+        progress: view.progress,
+        notes: None,
+        error: view.error,
+    }
+}
+
+/// Where the updater stands, as a typed contract `UpdaterState` (`None` when unavailable).
+pub fn state_record(s: &App) -> Option<UpdaterState> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        opencode_feature_updater::state_view(s).map(state_from_view)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        None
+    }
 }
 
 /// Where the updater stands, as the `UpdaterState` plugin record (`Data::Nil` when unavailable).
 pub fn state_data(s: &App) -> Data {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        opencode_feature_updater::state_view(s).map_or(Data::Nil, state_to_data)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = s;
-        Data::Nil
-    }
+    state_record(s).encode_data()
 }
 
 /// `Updater:CheckAsync()`: checks now and completes `done` with the `UpdaterState` record.
-pub fn check_async(s: &App, done: Completer) {
+pub fn check_async(s: &App, done: TypedCompleter<UpdaterState>) {
     #[cfg(not(target_arch = "wasm32"))]
-    opencode_feature_updater::check_with(s, move |view| {
-        done.complete(view.map_or(Data::Nil, state_to_data));
+    opencode_feature_updater::check_with(s, move |view| match view {
+        Some(v) => done.resolve(state_from_view(v)),
+        // Preserve legacy `null` settlement if `features/updater` drops a waiting check ticket.
+        None => done.into_raw().complete(Data::Nil),
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        done.complete(Data::Map(
-            [
-                ("phase".to_owned(), Data::String("error".into())),
-                ("error".to_owned(), Data::String(NO_UPDATER.into())),
-            ]
-            .into_iter()
-            .collect(),
-        ));
+        done.resolve(UpdaterState {
+            phase: UpdaterPhase::Error,
+            version: None,
+            progress: None,
+            notes: None,
+            error: Some(NO_UPDATER.into()),
+        });
     }
 }
 
 /// `Updater:InstallAsync()`: restarts into the ready version or opens a required download;
-/// completes `done` with `Data::Nil` on hand-off or an error string.
-pub fn install_async(s: &App, done: Completer) {
+/// resolves `done` with `None` (`null`) on hand-off or an error string.
+pub fn install_async(s: &App, done: TypedCompleter<Option<String>>) {
     #[cfg(not(target_arch = "wasm32"))]
     opencode_feature_updater::install_with(s, move |err| {
-        done.complete(err.map_or(Data::Nil, Data::String));
+        done.resolve(err);
     });
     #[cfg(target_arch = "wasm32")]
     {
         let _ = s;
-        done.complete(Data::String(NO_UPDATER.into()));
+        done.resolve(Some(NO_UPDATER.into()));
     }
 }
 
@@ -276,6 +284,39 @@ pub(crate) fn revision_untracked(s: &App) -> u64 {
     }
 }
 
+/// Staged or required update version string while an update pill is shown (`None` otherwise or on `wasm32`).
+pub(crate) fn pending_version_untracked(s: &App) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.kernel.slots.untracked(&UPDATER).service().and_then(|svc| match &svc.borrow().snapshot().state {
+            opencode_feature_updater::machine::View::Ready(v)
+            | opencode_feature_updater::machine::View::DownloadRequired(v)
+            | opencode_feature_updater::machine::View::Installing(v) => Some(v.clone()),
+            _ => None,
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        None
+    }
+}
+
+/// Whether the updater's window half still needs to run its startup What's New check for this
+/// build version (`plugins/updater/init.js` `seen` vs `App.Version`). Once `seen.version`
+/// matches `build_version()`, the window half has zero launch work and stays dormant until an
+/// update becomes pill-visible/installed, Settings opens, or a manual check runs.
+pub(crate) fn needs_whats_new() -> bool {
+    let version = build_version();
+    if version.is_empty() {
+        return false;
+    }
+    let seen = crate::plugin_host::stores::text("updater", "plugin.updater", "seen")
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("version")?.as_str().map(str::to_owned));
+    seen.as_deref() != Some(version)
+}
+
 /// Running version shown in Settings › About (bundle version once reported, else build version).
 pub(crate) fn display_version(s: &App) -> String {
     #[cfg(not(target_arch = "wasm32"))]
@@ -351,8 +392,70 @@ pub fn init() {
     });
 }
 
+/// Explicit per-window state machine tracking which externally-installed version has already
+/// woken this window, so the 10-minute background re-check (`Installed -> Checking -> Installed`
+/// for the same version) does not re-wake a dormant `updater` VM and repeat the toast, while a
+/// newer `Installed` version or any pill-visible phase wakes it immediately.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum InstalledNoticeState {
+    #[default]
+    None,
+    Announced { version: String },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum InstalledNoticeEvent<'a> {
+    StateChanged(Option<&'a UpdaterState>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstalledNoticeEffect {
+    None,
+    Wake,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn step_installed_notice(
+    state: &mut InstalledNoticeState,
+    event: InstalledNoticeEvent<'_>,
+) -> InstalledNoticeEffect {
+    let InstalledNoticeEvent::StateChanged(Some(st)) = event else {
+        return InstalledNoticeEffect::None;
+    };
+    match st.phase {
+        UpdaterPhase::Ready | UpdaterPhase::DownloadRequired | UpdaterPhase::Installing => {
+            if matches!(state, InstalledNoticeState::Announced { version } if st.version.as_deref() != Some(version.as_str())) {
+                *state = InstalledNoticeState::None;
+            }
+            InstalledNoticeEffect::Wake
+        }
+        UpdaterPhase::Installed => {
+            let Some(v) = st.version.as_deref().filter(|v| !v.is_empty()) else {
+                return InstalledNoticeEffect::None;
+            };
+            match state {
+                InstalledNoticeState::Announced { version } if version == v => InstalledNoticeEffect::None,
+                _ => {
+                    *state = InstalledNoticeState::Announced { version: v.to_owned() };
+                    InstalledNoticeEffect::Wake
+                }
+            }
+        }
+        UpdaterPhase::Checking | UpdaterPhase::Idle | UpdaterPhase::Error => InstalledNoticeEffect::None,
+        UpdaterPhase::Disabled | UpdaterPhase::UpToDate | UpdaterPhase::Downloading => {
+            *state = InstalledNoticeState::None;
+            InstalledNoticeEffect::None
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) static UPDATER: opencode_kernel::Slot<Updater> = opencode_kernel::Slot::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+static UPDATER_NOTICE: opencode_kernel::Slot<InstalledNoticeState> = opencode_kernel::Slot::new();
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UpdaterHost for App {
@@ -377,6 +480,7 @@ impl Feature<App> for UpdaterFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&UPDATER);
+        builder.register_slot(&UPDATER_NOTICE);
         builder.schedule(crate::tick::stage::INGEST_LOCAL, "updater.poll", |s, _, tx| {
             sync_auto_check_pref();
             sync_install_on_quit_pref();
@@ -398,7 +502,19 @@ impl Feature<App> for UpdaterFeature {
                     }
                 });
             }
-            poll(s, tx)
+            let changed = poll(s, tx);
+            if changed {
+                let state = state_record(s);
+                let mut notice = s.kernel.slots.untracked(&UPDATER_NOTICE).clone();
+                let effect = step_installed_notice(&mut notice, InstalledNoticeEvent::StateChanged(state.as_ref()));
+                if notice != *s.kernel.slots.untracked(&UPDATER_NOTICE) {
+                    *s.kernel.slots.get_mut(&UPDATER_NOTICE) = notice;
+                }
+                if effect == InstalledNoticeEffect::Wake {
+                    crate::plugin_host::notify_updater_state_changed(s, tx);
+                }
+            }
+            changed
         });
         builder.schedule(crate::tick::stage::PERSIST_FLUSH, "updater.poll_owed", |s, _, _| {
             poll_owed(s);

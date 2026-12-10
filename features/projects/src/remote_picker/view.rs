@@ -9,7 +9,7 @@ use opencode_i18n::t;
 use opencode_ui::focus::FocusExt;
 use opencode_ui::popover::MENU;
 use opencode_ui::widgets::{DialogSize, Fit, button, dialog_window, sized_modal};
-use rune::{Color, Cx, Direction, El, TextStyle, Tx, col, icon, row, text};
+use rune::{Align, Color, Cx, Direction, El, EscapeBand, Side, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, TextInput};
 use rune_theme_opencode::icons as ic;
 use opencode_ui::palette::{Elevate as _, Pal, kit};
@@ -26,9 +26,9 @@ const INDENT: f32 = 16.0;
 pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
     let host: &dyn ProjectsHost = s;
     let Some(o) = host.remote_picker().open() else { return Vec::new() };
-    let k = kit(p);
+    let k = &kit(p);
     let titles = header_titles(o, p);
-    let close = close_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| super::close(s, tx));
+    let close = close_button_shell(p).on_press(|s: &mut H, tx: &mut Tx| super::close(s, tx));
     let header = row().key("directory-picker-header").w_full().padding(16.0).items_start().child(titles).child(close);
 
     let input = TextInput::new(&o.input)
@@ -37,9 +37,13 @@ pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
         .width(None)
         .spellcheck(false);
     // `showClearButton`: only while something is typed.
-    let input = if o.input.text.is_empty() { input } else { input.clear_button() };
-    let input = input
-        .on_edit(|s: &mut H| super::input_edit(s))
+    let input = if o.input.text.is_empty() {
+        input
+    } else {
+        input.clear_button().on_action(|s: &mut H, tx: &mut Tx| super::clear_input(s, tx))
+    };
+    let mut input = input
+        .on_edit_opt(|s: &mut H| super::input_edit(s))
         .on_change(|s: &mut H, tx: &mut Tx| super::typed(s, tx))
         .on_key(|s: &mut H, ev, tx| super::key(s, ev, tx))
         .build(k)
@@ -47,19 +51,31 @@ pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
         .grow(1.0)
         .shrink()
         .min_w(0.0);
-    let mut path = row().key("directory-picker-path").w_full().gap(8.0).center_y().child(input);
     if let Suggest::Shown { items, active } = &o.suggest {
-        let mut list = suggestions_shell(p);
+        let mut list = suggestions_shell::<H>(p)
+            .anchored_fit("directory-picker-input", Side::Bottom, Align::Start, 4.0)
+            .anchored_round()
+            .escape_band(EscapeBand::POPOVER)
+            .on_escape(|s: &mut H, tx: &mut Tx| super::dismiss(s, tx))
+            // Keep in the `.raise()` pass so `popup-modal` (context menu from `CHROME_POPUP`,
+            // portaled into `POPOVERS` after `DIALOG`) sorts in tree order above suggestions.
+            .raise();
+        if let Some(w) = rune::memo::layout_with("directory-picker-input", |r| r[2])
+            && w > 0.0
+        {
+            list = list.w(w);
+        }
         for (i, item) in items.iter().enumerate() {
             let to = item.clone();
             let lit = Some(i) == *active;
             list = list.child(
                 suggestion_row_shell(p, i, item, &o.home, lit)
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| super::choose_input(s, to.clone(), tx)),
+                    .on_press(move |s: &mut H, tx: &mut Tx| super::choose_input(s, to.clone(), tx)),
             );
         }
-        path = path.child(list.raise());
+        input = input.portal(opencode_ui::portal::POPOVERS, list);
     }
+    let path = row().key("directory-picker-path").w_full().gap(8.0).center_y().child(input);
 
     let mut body = col().key("directory-picker-body").w_full().grow(1.0).min_h(0.0).gap(12.0).pt(14.0).px(16.0).child(path);
     if !o.recent.is_empty() {
@@ -79,7 +95,7 @@ pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
                         .child(text(name).font(font).color(color).truncate().shrink().min_w(0.0))
                 })
                 .help(full)
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| super::navigate(s, to.clone(), tx))
+                .on_press(move |s: &mut H, tx: &mut Tx| super::navigate(s, to.clone(), tx))
                 .build(k)
                 .key(format!("recent-{}", proj.id))
                 .focus_default(p);
@@ -90,7 +106,7 @@ pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
             chips = chips.child(
                 button("…", ButtonVariant::Ghost)
                     .help(t!("dialog.directory.moreProjects"))
-                    .on_press_tx(|s: &mut H, tx: &mut Tx| super::toggle_more_projects(s, tx))
+                    .on_press(|s: &mut H, tx: &mut Tx| super::toggle_more_projects(s, tx))
                     .build(k)
                     .key("directory-picker-more-projects")
                     .label_static(t!("dialog.directory.moreProjects"))
@@ -127,7 +143,7 @@ pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
                         .hover(p.row_active)
                         .press(p.pressed)
                         .focus_inset(p)
-                        .on_press_tx(move |s: &mut H, tx: &mut Tx| super::navigate(s, dir.clone(), tx))
+                        .on_press(move |s: &mut H, tx: &mut Tx| super::navigate(s, dir.clone(), tx))
                         .child(text(project.name.clone()).font(UI).color(p.text).truncate()),
                 );
             }
@@ -145,7 +161,7 @@ pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
             nav = nav.child(
                 button(label, ButtonVariant::Ghost)
                     .help(path.clone())
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| super::navigate(s, path.clone(), tx))
+                    .on_press(move |s: &mut H, tx: &mut Tx| super::navigate(s, path.clone(), tx))
                     .build(k)
                     .focus_default(p),
             );
@@ -156,14 +172,14 @@ pub fn view<H: ProjectsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
     body = body.child(browser::<H>(o, p));
     let picked = o.tree.result().is_some() || !o.input.text.trim().is_empty();
     let cancel = button(t!("common.cancel"), ButtonVariant::Neutral)
-        .on_press_tx(|s: &mut H, tx: &mut Tx| super::close(s, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| super::close(s, tx))
         .build(k)
         .key("directory-picker-cancel")
         .focus_default(p);
     let select = opencode_ui::widgets::not_allowed(
         button(t!("dialog.directory.action.selectFolder"), ButtonVariant::Contrast)
             .disabled(!picked)
-            .on_press_tx(|s: &mut H, tx: &mut Tx| super::resolve_pick(s, tx))
+            .on_press(|s: &mut H, tx: &mut Tx| super::resolve_pick(s, tx))
             .build(k)
             .key("directory-picker-select")
             .focus_default(p),
@@ -242,15 +258,16 @@ fn close_button_shell(p: &Pal) -> El {
         .child(icon(&ic::CLOSE, 20.0).color(p.icon_muted))
 }
 
-fn suggestions_shell(p: &Pal) -> El {
+fn suggestions_shell<H: ProjectsHost + 'static>(p: &Pal) -> El {
     col()
         .key("directory-picker-suggestions")
         .role("listbox")
-        .pin(Some(0.0), Some(34.0), Some(0.0), None)
+        .min_w(160.0)
         .padding(MENU.inset)
         .radius(MENU.radius())
         .fill(p.layer1)
         .elevate(p.floating)
+        .on_press(|_: &mut H| {})
 }
 
 fn suggestion_row_shell(p: &Pal, i: usize, item: &str, home: &str, lit: bool) -> El {
@@ -355,7 +372,7 @@ fn browser<H: ProjectsHost + 'static>(o: &Open, p: &Pal) -> El {
             let is_git = o.git(&d.absolute);
             let to = d.absolute.clone();
             tree_row_shell(p, &d, depth, open, lit, failed, is_git)
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| super::toggle(s, &to, tx))
+                .on_press(move |s: &mut H, tx: &mut Tx| super::toggle(s, &to, tx))
         })
         .collect();
     // Desktop's Pierre tree scrolls itself with its own bar (`workspaces/selection/dialog.tsx:533`),

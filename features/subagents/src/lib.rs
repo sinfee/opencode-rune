@@ -11,16 +11,18 @@
 pub mod activity;
 mod cache;
 pub mod jobs;
+pub mod marks;
 pub mod reply;
 pub mod shells;
 
 pub use cache::running_subagents;
+pub use marks::SubagentFailures;
 
 use std::collections::HashSet;
 
 use opencode_kit::model::{SessionInfo, Transcript};
-use rune::{Edge, Effect, El, KeyEvent, Reveal, SpringPair, Transition, Tx, col, el, icon, row, text};
-use rune_knobs::{Knob, Knobs};
+use rune::{Edge, Effect, El, KeyEvent, Reveal, SpringPair, Transition, Tx, col, el, row, text};
+use rune_knobs::Knobs;
 use session_view::focus::FocusExt;
 use session_view::inline::InlineSwap;
 use session_view::odometer::odometer;
@@ -28,17 +30,12 @@ use session_view::palette::{Elevate as _, Pal};
 use session_view::roll::SLIDE;
 use session_view::style::{INSTANT, UI, activity_ring_sized};
 
-pub use session_view::knobs::CAPSULE_RADIUS;
+pub use session_view::knobs::{CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING};
 pub use session_view::subagent_card::{elapsed, run_time};
 pub use shells::follow as shell_follow;
 pub use shells::tail as shell_tail;
 pub use shells::view as shells_view;
 pub use shells::{JobListReply, Shell, Shells, StopTarget, SubagentJob, SubagentReply, SubagentRequest, apply_reply, execute_request};
-
-/// The subagent capsule's fill: 1 is Desktop's (the composer's surface), 0 a bare hairline.
-pub const CAPSULE_FILL: Knob = Knob::new("Capsule fill", 0.0, 1.0, 1.0).about("How solid the subagent capsule fill is");
-/// Its hairline: 1 is Desktop's raised ring (the composer's), 0 the faint muted border.
-pub const CAPSULE_RING: Knob = Knob::new("Capsule ring", 0.0, 1.0, 1.0).about("Strength of the subagent capsule hairline");
 
 /// A composer pill's height (`composer-lane.css:7`).
 pub const CHIP_H: f32 = session_view::jump::CHIP_H;
@@ -94,7 +91,7 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     }
     /// Unique `(shells_cell, running_cell, sessions_cell)` identity disambiguating thread-local
     /// caches across multiple host windows sharing `ServerData`.
-    fn host_cache_id(&self) -> (u32, u32, u32) {
+    fn host_cache_id(&self) -> (u64, u64, u64) {
         (0, 0, 0)
     }
     /// Monotonic version of `shells()` when tracked by the host.
@@ -105,8 +102,8 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn running_sessions_version(&self) -> Option<u64> {
         None
     }
-    /// Monotonic version of `sessions()` when tracked by the host.
-    fn session_infos_version(&self) -> Option<u64> {
+    /// Monotonic `(cell_id, version)` stamp of `sessions()` when tracked by the host.
+    fn session_infos_version(&self) -> Option<(u64, u64)> {
         None
     }
     /// Set of currently running session IDs.
@@ -116,7 +113,7 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn run_started(&self, child: &str, call: Option<i64>) -> i64 {
         let info = self.session_info(child);
         let created = info.map_or(0, |i| i.created);
-        let idle = info.and_then(|i| i.idle).unwrap_or(0);
+        let idle = info.and_then(|i| i.idle.get()).unwrap_or(0);
         created.max(idle).max(call.unwrap_or(0))
     }
 
@@ -137,6 +134,24 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     /// Resolved provider, model name, and optional variant for subagent `id`
     /// (`packages/app/src/session/composer/region.tsx:565-583`).
     fn subagent_model(&self, _id: &str) -> Option<SubagentModel> {
+        None
+    }
+    /// Whether subagent `id`, or a session below it, waits on a permission or question.
+    fn subagent_waiting(&self, _id: &str) -> bool {
+        false
+    }
+    /// Whether subagent `id`'s latest live step failed or is waiting to retry over SSE.
+    fn subagent_failed(&self, _id: &str) -> bool {
+        false
+    }
+    /// Untracked read of the host's live subagent step-failure tracker, used to skip no-op
+    /// mutations without dirtying [`rune::Tracked`] state.
+    fn subagent_failures_untracked(&self) -> Option<&SubagentFailures> {
+        None
+    }
+    /// Tracked mutable access to the host's live subagent step-failure tracker (invoked only
+    /// after [`Self::subagent_failures_untracked`] confirms the set will change).
+    fn subagent_failures_mut(&mut self) -> Option<&mut SubagentFailures> {
         None
     }
     /// Whether shell call `call`'s timeline console is currently open (and thus follows its
@@ -270,7 +285,7 @@ pub fn capsule<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Optio
     if subs + scr + sh == 0 {
         return None;
     }
-    Some(build_capsule_shell(host, p, id, subs, scr, sh).on_press_tx(|s: &mut H, tx: &mut Tx| toggle_activity(s, tx)))
+    Some(build_capsule_shell(host, p, id, subs, scr, sh).on_press(|s: &mut H, tx: &mut Tx| toggle_activity(s, tx)))
 }
 
 /// The capsule's counts: running subagents, background scripts, and background shells with the
@@ -279,12 +294,12 @@ pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
     let subs = running_subagents(host, id);
     let scr = jobs::scripts(host, id);
     let sh = shells::running_for(host, id);
-    let extra = if host.active_session_id() == Some(id) {
-        usize::from(shells::held_for(host, &subs, &scr, &sh))
-    } else {
-        usize::from(shells::held(host))
+    let (extra_scr, extra_sh) = match &host.shells().activity.panel {
+        activity::Panel::Script { script, .. } if script.session == id && !scr.iter().any(|s| s.id == script.id) => (1, 0),
+        activity::Panel::Shell { shell, .. } if shell.session == id && !sh.iter().any(|r| r.id == shell.id) => (0, 1),
+        _ => (0, 0),
     };
-    (subs.len(), scr.len(), sh.len() + extra)
+    (subs.len(), scr.len() + extra_scr, sh.len() + extra_sh)
 }
 
 struct CapsuleStyle<'a> {
@@ -309,7 +324,7 @@ fn capsule_group(st: &CapsuleStyle<'_>, key: &str, label: &str, n: usize, traili
         (None, label)
     };
 
-    let mut grp = row().key(format!("chip-grp-{key}")).gap(0.0).center_y();
+    let mut grp = row().key(format!("chip-grp-{key}-{id}")).gap(0.0).center_y();
     if !reduced {
         grp = grp.animate_layout().animated_changes().motion(SLIDE);
     }
@@ -367,16 +382,17 @@ fn build_capsule_shell(host: &dyn SubagentsHost, p: &Pal, id: &str, subs: usize,
     let summary = activity::summary(subs, scr, sh);
     // Leading glyph sits 8 in and 6 from the words, which keep their own 8 apart
     // (`composer-lane.css:62-66`, `session-activity-summary`'s `gap-2`).
-    let mut chip = chip(host, p, "activity-chip", summary.label, host.shells().activity.is_open())
+    let chip_key = format!("activity-chip-{id}");
+    let mut chip = chip(host, p, &chip_key, summary.label, host.shells().activity.is_open())
         .pl(8.0)
         .gap(6.0)
         .child(activity_ring_sized(p, 16.0));
     if !reduced {
         chip = chip.animate_layout().animated_changes().motion(SLIDE);
     }
-    // Clip words at the capsule's animated inner width (full chip height so the odometer's
-    // vertical roll is never cut) while keeping the outer chip's raised box_shadow unclipped.
-    let mut words = row().key("chip-summary").h(session_view::jump::chip_height()).gap(0.0).center_y().clip_soft(0.0);
+    // Clip words horizontally at the capsule's animated inner width so the odometer's vertical
+    // roll and glyph ink stay unclipped, while keeping the outer chip's raised box_shadow intact.
+    let mut words = row().key(format!("chip-summary-{id}")).h(session_view::jump::chip_height()).gap(0.0).center_y().clip_x();
     if !reduced {
         words = words.animate_layout().animated_changes().motion(SLIDE);
     }
@@ -440,7 +456,7 @@ pub fn chip_with_knobs(knobs: &Knobs, p: &Pal, key: &str, label: String, open: b
 }
 
 /// The capsule's list (`session-activity-panel`): a floating menu above the capsule, start
-/// edges aligned, one 28pt row per running subagent with the spinner, a named agent's badge
+/// edges aligned, one 28pt row per running subagent with its model's provider logo (or fallback kind mark, `marks`), a named agent's badge
 /// (none for the default `general`), its task in muted text, and its run time in a shared
 /// right-aligned 11pt trailing column, then one per background script or shell with its mark
 /// and command. The task fills the space before the trailing column and fades out where it's
@@ -454,8 +470,8 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     if !host.shells().activity.is_open() {
         return None;
     }
-    if host.shells().activity.shown().is_some() {
-        return shells_view::panel(host, p);
+    if host.shells().activity.is_detail() {
+        return shells_view::panel(host, p, id);
     }
     let layout = prepare_panel_layout(host, id)?;
     let clock = panel_clock(host);
@@ -467,11 +483,13 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
         let model = host.subagent_model(&it.session);
         let ms = (it.started > 0).then(|| clock - it.started);
         let end_el = shells_view::end(host, p, &it.session, activity::Kind::Subagent, ms, layout.time_w);
+        let provider_icon = model.as_ref().and_then(|m| m.provider_icon);
+        let lead = marks::subagent_lead(p, provider_icon, marks::subagent_dot(host, p, &it.session));
         list = list.child(
-            build_subagent_row_shell(p, it, name, model.as_ref(), end_el)
+            build_subagent_row_shell(p, it, name, model.as_ref(), lead, end_el)
                 .on_visible(move |s: &mut H, on, tx: &mut Tx| prefetch_on_visible(s, &visible, on, tx))
                 .on_hover_change(move |s: &mut H, inside, tx: &mut Tx| prefetch_on_hover(s, &hover, inside, tx))
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| open_child_instant(s, &parent, &child, &title, &agent, tx))
+                .on_press(move |s: &mut H, tx: &mut Tx| open_child_instant(s, &parent, &child, &title, &agent, tx))
                 .on_key(move |s: &mut H, ev: &KeyEvent, tx: &mut Tx| shells_view::stop_on_delete(s, &stop_key, activity::Kind::Subagent, ev, tx)),
         );
     }
@@ -486,10 +504,10 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     }
     // `MenuScroll` (`activity-chips.tsx:214`). What it holds comes in with the list, not on fades
     // of its own.
-    let rows = session_view::scroller::scroller("activity-scroll")
+    let rows = session_view::scroller::scroller(format!("activity-scroll-{id}"))
         .bar(session_view::scroller::Bar::MenuScroll)
         .build::<H>(p, col().w_full().h(layout.h).scroll_edge_fade(12.0).scroll_margin(PANEL_PAD).instant_changes(), list);
-    Some(build_panel_frame(host.knobs(), p, layout.width, layout.label, rows).on_press(|_: &mut H| {}))
+    Some(build_panel_frame(host.knobs(), p, id, layout.width, layout.label, rows).on_press(|_: &mut H| {}))
 }
 
 struct PanelLayout {
@@ -521,15 +539,15 @@ fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayou
     };
     let label_w = items.iter().map(task_w).fold(0.0, f32::max);
     let commands = scripts.iter().map(|sc| sc.label.as_str()).chain(shell_items.iter().map(|sh| sh.command.as_str()));
-    let command_w = commands.map(|c| width(&shells_view::one_line(c), shells_view::COMMAND)).fold(0.0, f32::max);
+    let command_w = commands.map(|c| width(&rune::text::collapse_whitespace(c), shells_view::COMMAND)).fold(0.0, f32::max);
     let span = label_w.max(command_w);
     let starts = items.iter().map(|it| it.started).chain(scripts.iter().map(|sc| sc.started)).chain(shell_items.iter().map(|sh| sh.started));
     let time_w = starts.map(|started| shells_view::time_w((started > 0).then(|| clock - started))).fold(0.0, f32::max);
     // Panel inset 4 + hairline 0.5, row inset 4, then the mark, the task (or command) and the
-    // shared trailing column, 6 apart with 8 more before the column (`activity-chips.css:9-64`).
+    // shared trailing column, 6 after the mark and 2 (`6 + END_GAP_EXTRA`) before the column.
     let natural = 2.0 * (PANEL_PAD + 0.5 + 4.0) + 16.0 + 6.0 + span + 6.0 + shells_view::END_GAP_EXTRA + shells_view::panel_end_w(time_w);
-    // A list with shells opens as wide as a shell's panel, so drilling into one doesn't jump.
-    let width = if shell_items.is_empty() { natural.clamp(PANEL_MIN_W, PANEL_W).ceil() } else { PANEL_W };
+    // A list with scripts or shells opens as wide as the detail panel, so drilling in doesn't jump.
+    let width = if scripts.is_empty() && shell_items.is_empty() { natural.clamp(PANEL_MIN_W, PANEL_W).ceil() } else { PANEL_W };
     let n = items.len() + scripts.len() + shell_items.len();
     let sep_h = if !items.is_empty() && (!scripts.is_empty() || !shell_items.is_empty()) { 9.0 } else { 0.0 };
     let h = (n as f32 * panel_row() + sep_h + 2.0 * PANEL_PAD).min(PANEL_MAX_H);
@@ -542,13 +560,10 @@ fn subagent_name(it: &Running) -> String {
     session_view::activity::events::agent_name(Some(&it.agent)).unwrap_or_default()
 }
 
-fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&SubagentModel>, end_el: El) -> El {
-    // Leading 16x16 glyph: the subagent model's provider logo when known, else the activity ring
-    // (`activity-chips.tsx:373-387`, `opencode#68460`).
-    let leading = match model.and_then(|m| m.provider_icon) {
-        Some(logo) => el().key("model-icon").size(16.0, 16.0).center().child(icon(logo, 16.0).color(p.icon_muted)),
-        None => activity_ring_sized(p, 16.0),
-    };
+fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&SubagentModel>, leading: El, end_el: El) -> El {
+    // Leading 16x16 glyph is the model's provider logo when known (falling back to the subagent
+    // kind glyph), matching Desktop (`activity-chips.tsx:373-387`, `opencode#68460`), with an
+    // optional corner status dot for waiting or failed steps.
     let mut r = row()
         .key(format!("sub-{}", it.session))
         .role("menuitem")
@@ -567,25 +582,28 @@ fn build_subagent_row_shell(p: &Pal, it: &Running, name: String, model: Option<&
         // A `general` row's task sits right after the leading glyph; a named agent's compact badge
         // comes before its task.
         .children((!name.is_empty()).then(|| session_view::popover::badge(p, &name).key("agent")))
-        .child(text(it.label.clone()).key("label").dir(rune::Direction::Auto).font(UI).color(p.muted).truncate_fade().grow(1.0).shrink().min_w(0.0))
+        .child(text(it.label.clone()).key("label").dir(rune::Direction::Auto).font(UI).color(p.muted).truncate_fade_width(shells_view::TITLE_FADE_EM).grow(1.0).shrink().min_w(0.0))
         .child(end_el);
     if let Some(m) = model {
-        let tip = match &m.variant {
+        let mut tip = match &m.variant {
             Some(v) => format!("{} {}", m.name, opencode_kit::model::capitalize(v)),
             None => m.name.clone(),
         };
+        if let Some(provider) = m.provider.as_deref().filter(|pr| !pr.is_empty() && !m.name.starts_with(*pr)) {
+            tip = format!("{tip} · {provider}");
+        }
         let side = if opencode_i18n::direction() == opencode_i18n::Direction::Rtl { rune::Side::Right } else { rune::Side::Left };
         r = r.help(tip).help_side(side);
     }
     r
 }
 
-fn build_panel_frame(knobs: &Knobs, p: &Pal, width: f32, label: String, rows: El) -> El {
+fn build_panel_frame(knobs: &Knobs, p: &Pal, id: &str, width: f32, label: String, rows: El) -> El {
     col()
-        .key("activity-panel")
+        .key(format!("activity-panel-{id}"))
         .role("menu")
         .label(label)
-        .above("activity-chip", 8.0)
+        .above(format!("activity-chip-{id}"), 8.0)
         .w(width)
         .radius(PANEL_RADIUS)
         .fill(p.layer1)

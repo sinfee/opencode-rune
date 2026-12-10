@@ -3,13 +3,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
+use opencode_plugin_runtime::bindings::{
+    Encoded, HostHandle,
+    records::store_value as store_val_keys,
+    services::{console as console_binding, contracts as contracts_binding, store as store_binding},
+};
+use opencode_plugin_spec as spec;
 use rune_psychoscript::LogLevel;
 
 use super::{
-    Data, HostCtx, JsError, JsFn, JsResult, Val, arg_data, arg_str, arg_val, call_fn_val,
-    data_to_val, make_signal, method, record, with_app,
+    Data, HostCtx, JsError, JsFn, JsResult, Key, Val, arg_data, arg_str, arg_val, call_fn_val,
+    data_to_val, make_signal, method, spec_half, with_app,
 };
 use crate::plugin_host::cx::{self, Dep};
 use crate::plugin_host::plugin::Kind;
@@ -27,6 +33,89 @@ thread_local! {
     /// Monotonic counter bumped on `store_changed` / `memory_changed` so watched-signal stamps
     /// and menubar checks notice store writes without bumping global `plugin_host::epoch()`.
     static GENERATION: Cell<u64> = const { Cell::new(0) };
+    /// Live per-store parsed JSON caches cleared and shrunk when the window rests.
+    static PARSED_CACHES: RefCell<Vec<Weak<RefCell<ParsedCache>>>> = const { RefCell::new(Vec::new()) };
+    static PARSED_REST_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+const MAX_PARSED_ENTRIES: usize = 64;
+
+struct ParsedEntry {
+    version: u64,
+    data: Data,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ParsedCache {
+    map: HashMap<Rc<str>, ParsedEntry>,
+    tick: u64,
+}
+
+impl ParsedCache {
+    fn get(&mut self, key: &Rc<str>, version: u64) -> Option<&Data> {
+        let entry = self.map.get_mut(key)?;
+        if entry.version != version {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        Some(&entry.data)
+    }
+
+    fn insert(&mut self, key: Rc<str>, version: u64, data: Data) {
+        if self.map.len() >= MAX_PARSED_ENTRIES
+            && !self.map.contains_key(&key)
+            && let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| Rc::clone(k))
+        {
+            self.map.remove(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.map.insert(key, ParsedEntry { version, data, last_used: self.tick });
+        if self.map.capacity() > MAX_PARSED_ENTRIES * 2 {
+            self.map.shrink_to(MAX_PARSED_ENTRIES);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+    }
+}
+
+/// Clears and shrinks all live per-store parsed JSON caches on this UI thread.
+pub(crate) fn rest_parsed_caches() {
+    PARSED_CACHES.with_borrow_mut(|list| {
+        list.retain(|weak| {
+            let Some(rc) = weak.upgrade() else { return false };
+            if let Ok(mut cache) = rc.try_borrow_mut() {
+                cache.clear();
+            }
+            true
+        });
+        if list.is_empty() {
+            list.shrink_to_fit();
+        } else if list.capacity() > list.len().saturating_mul(2).max(16) {
+            list.shrink_to(list.len());
+        }
+    });
+}
+
+fn register_parsed_cache(cache: &Rc<RefCell<ParsedCache>>) {
+    PARSED_REST_REGISTERED.with(|done| {
+        if !done.get() {
+            done.set(true);
+            rune::register_thread_rest_hook(rest_parsed_caches);
+        }
+    });
+    PARSED_CACHES.with_borrow_mut(|list| {
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Rc::downgrade(cache));
+    });
 }
 
 /// Monotonic version across all `Store` and `Store.Memory` writes.
@@ -39,56 +128,63 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
         "Store" => store(ctx, vmx, obj),
         "Contracts" => contracts(ctx, vmx, obj),
         _ => {
-            for (method_name, level) in [
-                ("Log", LogLevel::Info),
-                ("Warn", LogLevel::Warn),
-                ("Error", LogLevel::Error),
-            ] {
-                let plugin = vmx.half.id.clone();
-                method(ctx, obj, method_name, move |ctx, args| {
-                    let mut parts = Vec::with_capacity(args.len());
-                    for i in 0..args.len() {
-                        parts.push(ctx.format_val(args.get(i)));
-                    }
-                    console::push(&plugin, level, &parts.join("\t"));
-                    Ok(Val::UNDEFINED)
-                });
+            struct ConsoleHost {
+                own: Rc<str>,
             }
-            method(ctx, obj, "Lines", |ctx, _| {
-                cx::read(Dep::Console);
-                with_app("Console.Lines", |app| Ok(data_to_val(ctx, &console::lines(app))))
-            });
-            method(ctx, obj, "Clear", |_, _| {
-                console::clear();
-                crate::plugin_host::bump();
-                Ok(Val::UNDEFINED)
-            });
-            let own = vmx.half.id.clone();
-            method(ctx, obj, "Eval", move |ctx, args| {
-                let plugin = arg_str(ctx, args, 0)?;
-                let source = arg_str(ctx, args, 1)?;
-                let result = with_app("Console.Eval", |app| {
-                    Ok(if !super::diag::debug_build() {
-                        Err("The console's command bar runs in local and beta builds only".to_owned())
-                    } else if *own == *plugin {
-                        console::eval_here(ctx, &source)
-                    } else {
-                        console::eval(app, &plugin, &source)
-                    })
-                })?;
-                Ok(record(ctx, 2, |out| {
-                    out.bool("ok", result.is_ok());
-                    match result {
-                        Ok(value) => {
-                            out.str("value", &value);
-                        }
-                        Err(e) => {
-                            out.str("error", &e);
-                        }
-                    }
-                }))
-            });
-            Ok(())
+            impl ConsoleHost {
+                fn push(&self, ctx: &mut HostCtx<'_>, level: LogLevel, args: Vec<Val>) -> JsResult<()> {
+                    let parts: Vec<String> = args.into_iter().map(|v| ctx.format_val(v)).collect();
+                    console::push(&self.own, level, &parts.join("\t"));
+                    Ok(())
+                }
+            }
+            impl console_binding::Service for ConsoleHost {
+                fn log(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Info, arg0)
+                }
+                fn warn(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Warn, arg0)
+                }
+                fn error(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Error, arg0)
+                }
+                fn lines(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<spec::ConsoleLine>>> {
+                    cx::read(Dep::Console);
+                    with_app("Console.Lines", |app| Ok(console::lines(app).into()))
+                }
+                fn clear(&self, _ctx: &mut HostCtx<'_>) -> JsResult<()> {
+                    console::clear();
+                    crate::plugin_host::bump();
+                    Ok(())
+                }
+                fn eval(
+                    &self,
+                    ctx: &mut HostCtx<'_>,
+                    plugin_id: String,
+                    source: String,
+                ) -> JsResult<Encoded<spec::ConsoleEvalResult>> {
+                    let result = with_app("Console.Eval", |app| {
+                        Ok(if !super::diag::debug_build() {
+                            Err("The console's command bar runs in local and beta builds only".to_owned())
+                        } else if *self.own == *plugin_id {
+                            console::eval_here(ctx, &source)
+                        } else {
+                            console::eval(app, &plugin_id, &source)
+                        })
+                    })?;
+                    let rec = match result {
+                        Ok(value) => spec::ConsoleEvalResult { ok: true, value: Some(value), error: None },
+                        Err(e) => spec::ConsoleEvalResult { ok: false, value: None, error: Some(e) },
+                    };
+                    Ok(rec.into())
+                }
+            }
+            console_binding::register(
+                ctx,
+                obj,
+                spec_half(vmx.half.kind),
+                Rc::new(ConsoleHost { own: vmx.half.id.clone() }),
+            )
         }
     }
 }
@@ -145,22 +241,39 @@ pub(super) fn memory_value(plugin: &str, name: &str) -> Option<Data> {
     MEMORY.with_borrow(|m| m.get(&(plugin.to_owned(), name.to_owned())).cloned())
 }
 
-fn store(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    for (name, per_session) in [("Value", false), ("SessionValue", true)] {
-        let v = vmx.clone();
-        method(ctx, obj, name, move |ctx, args| {
-            let key = arg_str(ctx, args, 0)?;
-            let default = arg_val(args, 1);
-            value(ctx, &v, key, default, per_session)
-        });
+struct StoreHost(Rc<Vmx>);
+
+impl store_binding::Service for StoreHost {
+    fn value(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        name: String,
+        default: Val,
+    ) -> JsResult<HostHandle<spec::StoreValue>> {
+        value(ctx, &self.0, name, default, false).map(HostHandle::new)
     }
-    let v = vmx.clone();
-    method(ctx, obj, "Memory", move |ctx, args| {
-        let key = arg_str(ctx, args, 0)?;
-        let initial = arg_val(args, 1);
-        memory_store(ctx, &v, key, initial)
-    });
-    Ok(())
+
+    fn session_value(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        name: String,
+        default: Val,
+    ) -> JsResult<HostHandle<spec::SessionStoreValue>> {
+        value(ctx, &self.0, name, default, true).map(HostHandle::new)
+    }
+
+    fn memory(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        name: String,
+        initial: Val,
+    ) -> JsResult<HostHandle<spec::StoreValue>> {
+        memory_store(ctx, &self.0, name, initial).map(HostHandle::new)
+    }
+}
+
+fn store(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    store_binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(StoreHost(vmx.clone())))
 }
 
 fn memory_store(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: String, initial: Val) -> JsResult<Val> {
@@ -198,8 +311,7 @@ fn memory_store(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: String, initial: Val
         Ok(Val::num(memory_version(&p, &n) as f64))
     });
     let sig = make_signal(ctx, vmx, &format!("MemoryStore.{name}.Changed"))?;
-    let k_changed = ctx.key("Changed");
-    ctx.obj_set(o, k_changed, sig);
+    ctx.obj_set(o, store_val_keys::KEY_CHANGED, sig);
     Ok(o)
 }
 
@@ -218,9 +330,9 @@ fn value(
     let ns: Rc<str> = opencode_storage::plugin_namespace(&plugin).into();
     let read = {
         let (plugin, ns, name, default) = (plugin.clone(), ns.clone(), name.clone(), default);
-        type ParsedCache = HashMap<Rc<str>, (u64, Data)>;
-        // Each key's value as last parsed, by its version: a render reads it every time it runs.
+        // Bounded LRU of each key's value as last parsed, by its version: cleared on window rest.
         let parsed: Rc<RefCell<ParsedCache>> = Rc::default();
+        register_parsed_cache(&parsed);
         move |ctx: &mut HostCtx<'_>, session: &str| -> JsResult<Val> {
             let key: Rc<str> = if per_session {
                 with_app("Store", |app| {
@@ -238,10 +350,8 @@ fn value(
             };
             cx::read(Dep::Store(plugin.clone(), key.clone()));
             let version = store_version(&plugin, &key);
-            if let Some((v, data)) = parsed.borrow().get(&key)
-                && *v == version
-            {
-                return Ok(data_to_val(ctx, data));
+            if let Some(val) = parsed.borrow_mut().get(&key, version).map(|data| data_to_val(ctx, data)) {
+                return Ok(val);
             }
             // A value saved before values were kept per server is under the bare session id.
             let text = if per_session {
@@ -255,7 +365,7 @@ fn value(
             let data = text
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .map_or_else(|| default.clone(), |j| super::json_to_data(&j));
-            parsed.borrow_mut().insert(key, (version, data.clone()));
+            parsed.borrow_mut().insert(key, version, data.clone());
             Ok(data_to_val(ctx, &data))
         }
     };
@@ -297,8 +407,7 @@ fn value(
         Ok(Val::num(store_version(&p, &n) as f64))
     });
     let sig = make_signal(ctx, vmx, &format!("Store.{name}.Changed"))?;
-    let k_changed = ctx.key("Changed");
-    ctx.obj_set(o, k_changed, sig);
+    ctx.obj_set(o, store_val_keys::KEY_CHANGED, sig);
     Ok(o)
 }
 
@@ -361,6 +470,18 @@ pub fn withdraw_owner(owner: &str, kind: Kind, keep: Option<u64>) {
     }
 }
 
+/// Forgets what plugin `owner`'s `kind` half provided specifically from `vm`.
+pub fn withdraw_vm(owner: &str, kind: Kind, vm: u64) {
+    if opencode_plugin_runtime::contracts::withdraw_vm(owner, kind, vm) {
+        crate::plugin_host::bump();
+    }
+}
+
+/// Whether plugin `owner`'s `kind` half currently provides any contract from `vm`.
+pub fn owns_contract_from_vm(owner: &str, kind: Kind, vm: u64) -> bool {
+    opencode_plugin_runtime::contracts::owns_any_from_vm(owner, kind, vm)
+}
+
 fn invoke_contract_in_vm(vm_id: u64, f: &JsFn, args: &[Data]) -> Result<Data, String> {
     if let Some(res) = cx::with_app(|app| {
         app.plugins.list.iter().find_map(|p| {
@@ -406,13 +527,12 @@ fn contracts(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     // Reserve `"browser"` for the host-provided narrow contract (`UP-095-3P-CONTRACT`, official
     // `packages/plugin/src/gui/browser.ts`): third-party plugins cannot squat it and each consumer
     // gets isolated per-VM `ExperimentalBrowserTab` handles.
-    let k_provide = ctx.key("Provide");
     let base_provide = ctx
-        .obj_get(obj, k_provide)
+        .obj_get(obj, contracts_binding::KEY_PROVIDE)
         .and_then(|v| JsFn::pin(ctx, v))
         .ok_or_else(|| JsError::runtime("Contracts.Provide missing"))?;
     let is_builtin_browser = vmx.half.is_builtin("browser");
-    method(ctx, obj, "Provide", move |ctx, args| {
+    method(ctx, obj, contracts_binding::KEY_PROVIDE.as_str(), move |ctx, args| {
         let id = arg_str(ctx, args, 0)?;
         if id == "browser" && !is_builtin_browser {
             return Err(JsError::runtime(
@@ -425,13 +545,12 @@ fn contracts(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         call_fn_val(ctx, target, args.this(), &[id_val, val])
     });
 
-    let k_use = ctx.key("Use");
     let base_use = ctx
-        .obj_get(obj, k_use)
+        .obj_get(obj, contracts_binding::KEY_USE)
         .and_then(|v| JsFn::pin(ctx, v))
         .ok_or_else(|| JsError::runtime("Contracts.Use missing"))?;
     let v_use = vmx.clone();
-    method(ctx, obj, "Use", move |ctx, args| {
+    method(ctx, obj, contracts_binding::KEY_USE.as_str(), move |ctx, args| {
         let id = arg_str(ctx, args, 0)?;
         if id == "browser" {
             let v_s = v_use.clone();
@@ -444,18 +563,17 @@ fn contracts(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         call_fn_val(ctx, target, args.this(), &[id_val])
     });
 
-    let k_summary = ctx.key("Summary");
     let base_summary = ctx
-        .obj_get(obj, k_summary)
+        .obj_get(obj, contracts_binding::KEY_SUMMARY)
         .and_then(|v| JsFn::pin(ctx, v))
         .ok_or_else(|| JsError::runtime("Contracts.Summary missing"))?;
-    method(ctx, obj, "Summary", move |ctx, args| {
+    method(ctx, obj, contracts_binding::KEY_SUMMARY.as_str(), move |ctx, args| {
+        const KEY_BROWSER: Key = Key::new("browser");
         let target = base_summary.val(ctx);
         let out = call_fn_val(ctx, target, args.this(), &[])?;
         if super::browser_contract::available() && ctx.is_object(out) {
-            let k_browser = ctx.key("browser");
-            let active = ctx.new_str("active");
-            ctx.obj_set(out, k_browser, active);
+            let active = ctx.new_str(spec::LiveState::Active.as_str());
+            ctx.obj_set(out, KEY_BROWSER, active);
         }
         Ok(out)
     });

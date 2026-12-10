@@ -60,8 +60,6 @@ pub struct Half {
     pub sockets: Rc<opencode_plugin_runtime::websocket::WebSockets>,
     /// Workspace-confined filesystem watchers (`Workspace.WatchPath`) owned by this half.
     pub watchers: Rc<opencode_plugin_runtime::watcher::Watchers>,
-    /// Pending binary payloads for async JS `Uint8Array` returns (`Http.FetchAsync`, `Workspace.ReadBytesAsync`).
-    pub bytes_stash: opencode_plugin_runtime::bytes::ByteStash,
     /// Last seen process-wide `App.HostWindowClosed` sequence watermark.
     pub host_window_closed_seq: Cell<u64>,
     /// Last seen process-wide `Workspace.Removed` sequence watermark.
@@ -152,7 +150,6 @@ impl Half {
             procs: Rc::default(),
             sockets: Rc::default(),
             watchers: Rc::default(),
-            bytes_stash: opencode_plugin_runtime::bytes::ByteStash::default(),
             host_window_closed_seq: Cell::new(crate::plugin_host::services::app_meta::host_window_closed_seq()),
             workspace_removed_seq: Cell::new(crate::plugin_host::services::app_meta::workspace_removed_seq()),
             held: RefCell::default(),
@@ -191,10 +188,7 @@ impl Half {
                 self.in_flight_async.borrow_mut().retain(|v, _| *v == vm);
                 self.hot_save.borrow_mut().take_if(|f| f.vm_id() != vm);
                 self.hot_load.borrow_mut().take_if(|f| f.vm_id() != vm);
-                self.resources.borrow_mut().retain(|_, r| {
-                    r.value = None;
-                    !r.ticket.body().is_some_and(|b| b.has_items && b.items.is_none())
-                });
+                self.resources.borrow_mut().retain(|_, r| r.reset_for_adopt());
                 self.reads.borrow_mut().clear();
                 crate::plugin_host::services::timeline::invalidate_reader_cache();
                 self.failed.borrow_mut().clear();

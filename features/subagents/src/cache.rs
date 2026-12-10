@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use opencode_kit::model::{self, Message, Part};
+use opencode_kit::model::{Message, Part};
 
 use crate::{Running, SubagentsHost, ancestors, descends, jobs};
 
@@ -29,12 +29,12 @@ struct SubagentCallSession {
 
 #[derive(Clone)]
 struct RunningCacheEntry {
-    key: (u64, u64, u64, u64),
+    key: (u64, u64, (u64, u64), u64),
     items: Vec<(Running, Option<i64>)>,
     last_used: u64,
 }
 
-type SubagentScopeKey = ((u32, u32, u32), String, String);
+type SubagentScopeKey = ((u64, u64, u64), String, String);
 
 thread_local! {
     static SUBAGENT_CALLS: RefCell<HashMap<SubagentScopeKey, SubagentCallSession>> = RefCell::new(HashMap::new());
@@ -47,17 +47,17 @@ fn scan_subagent_calls(messages: &[Message], from: usize, out: &mut Vec<CachedSu
         let Message::Assistant(a) = m else { continue };
         let mi = from + offset;
         for p in &a.parts {
-            if let Part::Tool { name, title, input, metadata, .. } = p
-                && matches!(name.as_str(), "task" | "subagent")
-                && let Some(child) = model::subagent_session(input, metadata)
+            if let Part::Tool(t) = p
+                && matches!(t.name.as_str(), "task" | "subagent")
+                && let Some(child) = t.payload.summary().subagent_session()
             {
-                let agent = input["agent"].as_str().or(input["subagent_type"].as_str()).unwrap_or("");
+                let agent = t.payload.summary().agent_or_subagent_type();
                 out.push(CachedSubagentCall {
                     mi,
                     child: child.to_owned(),
-                    title: title.clone(),
+                    title: t.title(),
                     agent: agent.to_owned(),
-                    ran: model::tool_ran(metadata),
+                    ran: t.payload.summary().ran(),
                 });
             }
         }
@@ -192,7 +192,7 @@ pub fn running_subagents(host: &dyn SubagentsHost, id: &str) -> Vec<Running> {
             let label = call
                 .map(|c| c.title.clone())
                 .filter(|l| !l.is_empty())
-                .or(info.map(|i| i.title.clone()))
+                .or(info.map(|i| i.title.to_string()))
                 .unwrap_or_else(|| r.to_owned());
             let call_ran = call.and_then(|c| c.ran);
             let started = if info.is_some_and(|i| i.created > 0) { host.run_started(r, call_ran) } else { 0 };

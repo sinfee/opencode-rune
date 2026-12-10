@@ -140,17 +140,13 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
     /// Appends a path attachment to the composer.
     fn add_composer_path(&mut self, path: PathAttachment);
     /// Appends a quote comment to the composer.
-    fn push_composer_quote(&mut self, quote: PromptComment) {
-        let _ = quote;
-    }
+    fn push_composer_quote(&mut self, _: PromptComment) {}
+    /// Restores attached environment secrets into the composer after a failed send.
+    fn restore_composer_secrets(&mut self, _: Vec<opencode_kit::model::AttachedSecret>) {}
     /// Drops any pending local mention echo entries associated with message `id`.
-    fn retain_echoes_without(&mut self, id: &str) {
-        let _ = id;
-    }
+    fn retain_echoes_without(&mut self, _: &str) {}
     /// Removes a rejected/restored prompt from recall history (`removeHistoryEntry`, `model.ts:306`).
-    fn remove_prompt_history(&mut self, entry: &Entry) {
-        let _ = entry;
-    }
+    fn remove_prompt_history(&mut self, _: &Entry) {}
     /// Restores a rejected prompt into a non-active `session`'s parked draft when empty.
     fn restore_inactive_draft(&mut self, session: &str, entry: Entry, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<PromptComment>) {
         let _ = (session, entry, files, paths, quotes);
@@ -645,7 +641,7 @@ fn apply_receipts(host: &mut dyn SendFailedHost, receipts: Vec<(String, Result<r
         let found = match result {
             Ok(receipt::Receipt::Delivered(message)) => {
                 let session = host.unsent().get(&id).map(|s| s.session.clone()).unwrap_or_default();
-                host.transcripts_mut().entry(session.clone()).or_insert_with(|| Transcript { session: session.clone(), messages: vec![] }).merge(vec![*message]);
+                host.transcripts_mut().entry(session.clone()).or_insert_with(|| Transcript::new(session.clone(), vec![])).merge(vec![*message]);
                 if let Some(inbox) = host.inboxes_mut().get_mut(&session) {
                     inbox.remove(&id);
                 }
@@ -742,7 +738,7 @@ fn fail_send(host: &mut dyn SendFailedHost, id: &str) {
     if let Some(i) = host.inboxes_mut().get_mut(&sent.session) {
         i.remove(id);
     }
-    let t = host.transcripts_mut().entry(sent.session.clone()).or_insert_with(|| Transcript { session: sent.session.clone(), messages: vec![] });
+    let t = host.transcripts_mut().entry(sent.session.clone()).or_insert_with(|| Transcript::new(sent.session.clone(), vec![]));
     if !t.messages.iter().any(|m| m.id() == id) {
         t.messages.push(Message::User { id: id.into(), text: sent.draft.text.clone() });
     }

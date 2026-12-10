@@ -37,7 +37,7 @@ pub fn setup(s: &mut App, at: usize) {
         {"id":"story_image", "type":"user", "text":"Here's the revised dashboard. Does the chart have enough room?", "files":[{"mime":"image/png", "name":"dashboard.png", "uri":format!("media:{MEDIA}")}]},
         {"id":"story_answer", "type":"assistant", "time":{"created":100,"completed":101}, "tokens":{"input":42000}, "content":[{"type":"text","text":"Yes. The chart now fills the available width, and the controls stay aligned with the header.\n\nThe final image size and scroll position should be ready on the first frame."}]}
     ]})));
-    let page = Arc::new(Page { explicit_open: true, key:Key { id:TARGET.into(), updated:0 }, messages, cursor:None, stubs:vec![], asked:0, history:false, read_of: Default::default(), images:vec![], bytes:0, read:Default::default() });
+    let page = Arc::new(Page { epoch: 0, explicit_open: true, key:Key { id:TARGET.into(), updated:0 }, messages, cursor:None, stubs:vec![], asked:0, history:false, read_of: Default::default(), images:vec![], bytes:0, read:Default::default() });
     let (pages, send) = Pages::fixture(prefetched.then(|| page.clone()));
     s.pages.set(pages);
     s.transcripts.remove(TARGET);
@@ -45,7 +45,7 @@ pub fn setup(s: &mut App, at: usize) {
     s.composer_ext.attach = Default::default();
     s.composer_ext.attach.fixture_media(MEDIA, prefetched.then(|| png.clone()));
     *s.route = Route::here("ses_open_previous".into());
-    s.transcripts.insert("ses_open_previous".into(), Transcript { session:"ses_open_previous".into(), messages:vec![Message::User { id:"story_previous".into(), text:"Keep this session visible while the dashboard review gets ready.".into() }] });
+    s.transcripts.insert("ses_open_previous".into(), Transcript::new("ses_open_previous".into(), vec![Message::User { id:"story_previous".into(), text:"Keep this session visible while the dashboard review gets ready.".into() }]));
     if !s.sessions.iter().any(|i| i.id == TARGET) {
         let mut info = s.sessions.first().cloned().unwrap_or_default();
         info.id = TARGET.into(); info.title = "Dashboard review".into(); info.parent = None;

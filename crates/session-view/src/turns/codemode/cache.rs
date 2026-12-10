@@ -1,61 +1,24 @@
-//! Shared Code Mode normalization, keyed by call identity and semantic part revision.
-//! The revision includes every input read by flattening, not just status/call count: edits to
-//! an existing call, errors, files, images and reuse of an ID must all replace the result.
-//! Turn projection skips unchanged prefixes before reaching this cache.
+//! Shared Code Mode normalization, keyed by call identity and O(1) `ToolPayload` metadata hash.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use opencode_kit::model::{Attachment, ToolStatus};
-use serde_json::Value;
+use opencode_kit::model::{Attachment, ToolPayload, ToolStatus};
 
 use super::SyntheticTool;
 
-#[derive(Clone)]
-struct OwnedKey(String, bool, bool);
-
-trait KeyRef {
-    fn parts(&self) -> (&str, bool, bool);
-}
-
-impl KeyRef for OwnedKey {
-    fn parts(&self) -> (&str, bool, bool) { (&self.0, self.1, self.2) }
-}
-
-impl KeyRef for (&str, bool, bool) {
-    fn parts(&self) -> (&str, bool, bool) { *self }
-}
-
-impl PartialEq for OwnedKey {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
-}
-
-impl Eq for OwnedKey {}
-
-impl Hash for OwnedKey {
-    fn hash<H: Hasher>(&self, state: &mut H) { self.parts().hash(state); }
-}
-
-impl<'a> std::borrow::Borrow<dyn KeyRef + 'a> for OwnedKey {
-    fn borrow(&self) -> &(dyn KeyRef + 'a) { self }
-}
-
-impl PartialEq for dyn KeyRef + '_ {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
-}
-
-impl Eq for dyn KeyRef + '_ {}
-
-impl Hash for dyn KeyRef + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) { self.parts().hash(state); }
+crate::timeline::lru::borrowed_tuple_key! {
+    struct OwnedKey(String, bool, bool);
+    trait KeyRef -> (&str, bool, bool) { |k| (&k.0, k.1, k.2) }
 }
 
 type Parts = Option<Rc<[Rc<SyntheticTool>]>>;
 
 struct Part {
     version: u64,
+    payload_bytes: usize,
     weight: usize,
     parts: Parts,
 }
@@ -64,65 +27,149 @@ struct Part {
 struct Cache {
     parts: HashMap<OwnedKey, Part>,
     order: VecDeque<OwnedKey>,
-    total_bytes: usize,
+    /// Owned heap bytes of cached `SyntheticTool` payloads (excluding cloned `Arc<[u8]>`
+    /// attachment buffers already owned and counted by `app.transcripts`).
+    total_payload_bytes: usize,
+    /// Eviction weight (`payload_bytes + attachment_bytes`) enforcing `MAX_BYTES` across closed or
+    /// hibernated tabs so large `Arc<[u8]>` handles do not stay pinned indefinitely.
+    total_weight: usize,
 }
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    static REST_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Retain at most this many call/flag combinations and total estimated bytes so cloned
-/// `SyntheticTool` JSON trees and inline `Arc<[u8]>` image attachments stay strictly bounded.
+const MAINT_KEPT: usize = 32;
+const MAINT_MAX_BYTES: usize = 256 << 10;
+
+fn rest_cache() {
+    rest_trim(true);
+}
+
+pub(crate) fn rest_trim(full_rest: bool) {
+    CACHE.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        if full_rest {
+            cache.parts.clear();
+            cache.parts.shrink_to_fit();
+            cache.order.clear();
+            cache.order.shrink_to_fit();
+            cache.total_payload_bytes = 0;
+            cache.total_weight = 0;
+            return;
+        }
+        cache.evict_to(0, MAINT_KEPT.saturating_add(1), MAINT_MAX_BYTES, 1);
+        if cache.parts.is_empty() {
+            cache.parts.shrink_to_fit();
+            cache.order.clear();
+            cache.order.shrink_to_fit();
+        } else {
+            if cache.parts.capacity() > cache.parts.len().max(8).saturating_mul(2) {
+                let len = cache.parts.len();
+                cache.parts.shrink_to(len);
+            }
+            if cache.order.capacity() > cache.order.len().max(8).saturating_mul(2) {
+                let len = cache.order.len();
+                cache.order.shrink_to(len);
+            }
+        }
+    });
+}
+
+fn ensure_rest_hook() {
+    REST_REGISTERED.with(|done| {
+        if !done.get() {
+            done.set(true);
+            rune::register_thread_rest_hook(rest_cache);
+        }
+    });
+}
+
+/// Retain at most this many call/flag combinations and total estimated bytes so cached
+/// `SyntheticTool` payloads and inline `Arc<[u8]>` image attachment handles stay strictly bounded.
 const KEPT: usize = 512;
-const MAX_BYTES: usize = 4 << 20;
+const MAX_BYTES: usize = 2 << 20;
 const MAX_ENTRY_BYTES: usize = 1 << 20;
 
-fn json_bytes(v: &Value) -> usize {
-    std::mem::size_of::<Value>() + match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(s) => s.capacity(),
-        Value::Array(a) => a.iter().map(json_bytes).sum::<usize>(),
-        Value::Object(m) => m.iter().map(|(k, v)| k.capacity() + 24 + json_bytes(v)).sum::<usize>(),
-    }
+/// Approximate UI-thread owned heap bytes retained in the Code Mode flattening TLS cache
+/// (excludes cloned `Arc<[u8]>` attachment buffers already counted by `app.transcripts`).
+pub(crate) fn cache_bytes() -> usize {
+    CACHE.with(|cell| {
+        cell.try_borrow().map_or(0, |c| {
+            let map_bytes = c.parts.capacity().saturating_mul(std::mem::size_of::<(OwnedKey, Part)>());
+            let order_bytes = c.order.capacity().saturating_mul(std::mem::size_of::<OwnedKey>());
+            let key_bytes = c
+                .parts
+                .keys()
+                .fold(0usize, |a, k| a.saturating_add(k.0.capacity()))
+                .saturating_add(c.order.iter().fold(0usize, |a, k| a.saturating_add(k.0.capacity())));
+            c.total_payload_bytes
+                .saturating_add(map_bytes)
+                .saturating_add(order_bytes)
+                .saturating_add(key_bytes)
+        })
+    })
 }
 
-fn parts_weight(parts: &Parts) -> usize {
-    let Some(list) = parts else { return 64 };
-    list.iter().map(|t| {
-        std::mem::size_of::<SyntheticTool>()
-            + t.id.capacity()
-            + t.name.capacity()
-            + json_bytes(&t.input)
-            + json_bytes(&t.metadata)
-            // `Attachment::bytes` is an `Arc<[u8]>` owned by the transcript's `Part::Tool`;
-            // count only the handle overhead so `> 1 MiB` screenshots stay cached.
-            + t.files.iter().map(|f| f.mime.capacity() + f.name.capacity() + std::mem::size_of::<std::sync::Arc<[u8]>>()).sum::<usize>()
-    }).sum()
+/// Returns `(payload_bytes, attachment_bytes)`, counting each distinct non-empty `Arc<[u8]>` once
+/// within the entry. `payload_bytes` tracks owned heap bytes (reported by [`cache_bytes`] and
+/// capped per entry at `MAX_ENTRY_BYTES`), while `payload_bytes + attachment_bytes` is the eviction
+/// weight enforcing `MAX_BYTES` across closed/hibernated tabs (retaining the newest entry so an
+/// oversized inline screenshot does not re-flatten on every frame).
+fn parts_weight(parts: &Parts) -> (usize, usize) {
+    let Some(list) = parts else { return (64, 0) };
+    let mut seen_arcs: Vec<usize> = Vec::new();
+    list.iter().fold((0usize, 0usize), |(pay, att), t| {
+        let (meta, bytes) = t.files.iter().fold((0usize, 0usize), |(m, b), f| {
+            let uniq = if !f.bytes.is_empty() {
+                let ptr = f.bytes.as_ptr() as usize;
+                if seen_arcs.contains(&ptr) { 0 } else { seen_arcs.push(ptr); f.bytes.len() }
+            } else {
+                0
+            };
+            let handle = f.mime.capacity()
+                .saturating_add(f.name.capacity())
+                .saturating_add(std::mem::size_of::<std::sync::Arc<[u8]>>());
+            (m.saturating_add(handle), b.saturating_add(uniq))
+        });
+        let p = pay
+            .saturating_add(std::mem::size_of::<SyntheticTool>())
+            .saturating_add(t.id.capacity())
+            .saturating_add(t.name.capacity())
+            .saturating_add(t.payload.retained_bytes())
+            .saturating_add(meta);
+        (p, att.saturating_add(bytes))
+    })
 }
 
 impl Cache {
-    fn evict_for(&mut self, incoming: usize, cap: usize) {
-        while self.parts.len() >= cap || self.total_bytes.saturating_add(incoming) > MAX_BYTES {
+    fn evict_to(&mut self, incoming_weight: usize, cap: usize, max_bytes: usize, min_keep: usize) {
+        while self.parts.len() > min_keep
+            && (self.parts.len() >= cap || self.total_weight.saturating_add(incoming_weight) > max_bytes)
+        {
             let Some(old) = self.order.pop_front() else { break };
             if let Some(removed) = self.parts.remove(&old) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.weight);
+                self.total_payload_bytes = self.total_payload_bytes.saturating_sub(removed.payload_bytes);
+                self.total_weight = self.total_weight.saturating_sub(removed.weight);
             }
         }
+    }
+
+    fn evict_for(&mut self, incoming_weight: usize, cap: usize, min_keep: usize) {
+        self.evict_to(incoming_weight, cap, MAX_BYTES, min_keep);
     }
 }
 
 pub(in crate::turns) fn flatten(
-    id: &str, status: &ToolStatus, metadata: &Value, files: &[Attachment],
+    id: &str, status: &ToolStatus, payload: &ToolPayload, files: &[Attachment],
     script_diffs: bool, execute_block: bool,
 ) -> Parts {
     if execute_block || *status == ToolStatus::Pending { return None; }
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = std::hash::DefaultHasher::new();
     std::mem::discriminant(status).hash(&mut h);
-    hash_json(metadata, &mut h);
+    payload.summary().metadata_hash.hash(&mut h);
     for file in files {
-        // When `media` is `Some`, it is already a content hash; for inline bytes, cached
-        // `SyntheticTool` entries retain cloned `Arc<[u8]>` handles so allocation addresses
-        // cannot be reused (no ABA) while the cache entry stays alive.
         let inline = file.media.is_none().then(|| (file.bytes.as_ptr() as usize, file.bytes.len()));
         (&file.mime, &file.name, &file.media, inline).hash(&mut h);
     }
@@ -134,65 +181,44 @@ pub(in crate::turns) fn flatten(
         {
             return part.parts.clone();
         }
-        let parts = super::flatten_execute_parts(id, status, metadata, files, script_diffs, execute_block)
+        let parts = super::flatten_execute_parts(id, status, payload, files, script_diffs, execute_block)
             .map(|parts| parts.into_iter().map(Rc::new).collect::<Rc<[_]>>());
-        let weight = parts_weight(&parts);
-        if weight > MAX_ENTRY_BYTES {
+        let (payload_bytes, attachment_bytes) = parts_weight(&parts);
+        let weight = payload_bytes.saturating_add(attachment_bytes);
+        if payload_bytes > MAX_ENTRY_BYTES {
             if let Some(old) = cache.parts.remove(&lookup as &dyn KeyRef) {
-                cache.total_bytes = cache.total_bytes.saturating_sub(old.weight);
+                cache.total_payload_bytes = cache.total_payload_bytes.saturating_sub(old.payload_bytes);
+                cache.total_weight = cache.total_weight.saturating_sub(old.weight);
                 cache.order.retain(|k| k.parts() != lookup);
             }
             return parts;
         }
         if let Some(old) = cache.parts.get_mut(&lookup as &dyn KeyRef) {
-            cache.total_bytes = cache.total_bytes.saturating_sub(old.weight);
+            cache.total_payload_bytes = cache.total_payload_bytes.saturating_sub(old.payload_bytes);
+            cache.total_weight = cache.total_weight.saturating_sub(old.weight);
             old.version = version;
+            old.payload_bytes = payload_bytes;
             old.weight = weight;
             old.parts = parts.clone();
-            cache.total_bytes = cache.total_bytes.saturating_add(weight);
+            cache.total_payload_bytes = cache.total_payload_bytes.saturating_add(payload_bytes);
+            cache.total_weight = cache.total_weight.saturating_add(weight);
             if let Some(pos) = cache.order.iter().position(|k| k.parts() == lookup)
                 && let Some(key) = cache.order.remove(pos)
             {
                 cache.order.push_back(key);
             }
-            if cache.total_bytes > MAX_BYTES {
-                cache.evict_for(0, KEPT.saturating_add(1));
+            if cache.total_weight > MAX_BYTES {
+                cache.evict_for(0, KEPT.saturating_add(1), 1);
             }
         } else {
-            cache.evict_for(weight, KEPT);
+            ensure_rest_hook();
+            cache.evict_for(weight, KEPT, 0);
             let key = OwnedKey(id.to_owned(), script_diffs, execute_block);
             cache.order.push_back(key.clone());
-            cache.parts.insert(key, Part { version, weight, parts: parts.clone() });
-            cache.total_bytes = cache.total_bytes.saturating_add(weight);
+            cache.parts.insert(key, Part { version, payload_bytes, weight, parts: parts.clone() });
+            cache.total_payload_bytes = cache.total_payload_bytes.saturating_add(payload_bytes);
+            cache.total_weight = cache.total_weight.saturating_add(weight);
         }
         parts
     })
-}
-
-/// An allocation-free semantic revision. Object insertion order may cause a harmless cache
-/// miss after a refetch; unlike Value::hash, this never sorts/clones every object's keys.
-pub(crate) fn hash_json(value: &Value, h: &mut impl Hasher) {
-    std::mem::discriminant(value).hash(h);
-    match value {
-        Value::Null => {}
-        Value::Bool(v) => v.hash(h),
-        Value::Number(v) => {
-            if let Some(i) = v.as_i64() {
-                (0u8, i).hash(h);
-            } else if let Some(u) = v.as_u64() {
-                (1u8, u).hash(h);
-            } else if let Some(f) = v.as_f64() {
-                (2u8, f.to_bits()).hash(h);
-            }
-        }
-        Value::String(v) => v.hash(h),
-        Value::Array(v) => {
-            v.len().hash(h);
-            for v in v { hash_json(v, h); }
-        }
-        Value::Object(v) => {
-            v.len().hash(h);
-            for (key, v) in v { key.hash(h); hash_json(v, h); }
-        }
-    }
 }

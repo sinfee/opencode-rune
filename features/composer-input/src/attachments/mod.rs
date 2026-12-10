@@ -286,20 +286,21 @@ pub trait AttachmentsHost: opencode_kernel::AppFeedback {
     fn focus_composer(&mut self) {}
 }
 
-/// Attaches a file from disk: inline when the model reads it natively and it fits, else by
-/// path, uploading a copy first when the server is on another machine.
+fn push_path_attachment(host: &mut dyn AttachmentsHost, attachment: PathAttachment) {
+    if !host.attach_mut().add_path(attachment) {
+        host.toast_say(opencode_i18n::t!("prompt.toast.attachmentDuplicate.title").into(), String::new());
+    }
+}
+
+/// Attaches a file or directory from disk: directories attach by path on local servers
+/// (`application/x-directory`, `opencode#68426`) and are rejected on remote servers that require
+/// file uploads; files go inline when the model reads them natively and they fit, else by path,
+/// uploading a copy first when the server is on another machine.
 pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
     host.on_draft_edited();
     let name = name_of(path);
-    let size = match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => m.len() as usize,
-        Ok(_) => {
-            host.toast_say(
-                opencode_i18n::t!("rune.attach.failed").into(),
-                opencode_i18n::t!("rune.attach.folder", name = name),
-            );
-            return;
-        }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
         Err(e) => {
             host.toast_fail(
                 opencode_i18n::t!("rune.attach.failed").into(),
@@ -308,6 +309,41 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
             return;
         }
     };
+    if meta.is_dir() {
+        // Collapse trailing/duplicate separators so `/dir` and `/dir/` deduplicate cleanly
+        // without resolving symlinks or stripping root prefixes (`/` or `C:\`).
+        let normalized: PathBuf = path.components().collect();
+        let path_str = normalized.to_string_lossy().into_owned();
+        let dir_name = normalized
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_str.clone());
+        if host.live_server().is_some_and(|s| !s.is_local()) {
+            host.toast_say(
+                opencode_i18n::t!("rune.attach.failed").into(),
+                opencode_i18n::t!("rune.attach.folder", name = dir_name),
+            );
+            return;
+        }
+        push_path_attachment(
+            host,
+            PathAttachment {
+                name: dir_name,
+                mime: opencode_kit::prompt::DIRECTORY_MIME.to_owned(),
+                path: path_str,
+                mentions: Vec::new(),
+            },
+        );
+        return;
+    }
+    if !meta.is_file() {
+        host.toast_fail(
+            opencode_i18n::t!("rune.attach.failed").into(),
+            format!("{name}: {}", opencode_i18n::t!("common.requestFailed")),
+        );
+        return;
+    }
+    let size = meta.len() as usize;
     if native_mime_for(path, host.attachment_input()).is_some() && size <= MAX_BYTES {
         match from_path(path) {
             Ok(a) => {
@@ -327,14 +363,15 @@ pub fn attach_path(host: &mut dyn AttachmentsHost, path: &Path) {
         }
     };
     let Some(server) = host.live_server().filter(|s| !s.is_local()) else {
-        if !host.attach_mut().add_path(PathAttachment {
-            name,
-            mime,
-            path: path.to_string_lossy().into_owned(),
-            mentions: Vec::new(),
-        }) {
-            host.toast_say(opencode_i18n::t!("prompt.toast.attachmentDuplicate.title").into(), String::new());
-        }
+        push_path_attachment(
+            host,
+            PathAttachment {
+                name,
+                mime,
+                path: path.to_string_lossy().into_owned(),
+                mentions: Vec::new(),
+            },
+        );
         return;
     };
     // Each upload is its own (`attachments.ts:132`, a fresh id), so the same file twice
@@ -445,9 +482,6 @@ pub fn poll_uploads(host: &mut dyn AttachmentsHost, tx: &mut Tx) -> bool {
         changed |= !effects.is_empty();
         upload_effects(host, effects, None, tx);
     }
-    if changed {
-        tx.follow_edge();
-    }
     changed
 }
 
@@ -471,6 +505,10 @@ fn upload_effects(
                 if let Some(Ok(r)) = done.take() {
                     host.land_upload(draft.as_deref(), r);
                 }
+                // The upload card gives way to the landed chip: only this commit, not the
+                // 20 Hz progress ticks above, needs the composer's grow and the lane's lift.
+                tx.animated();
+                tx.follow_edge();
             }
             uploads::Effect::Reject(attempt, why) => {
                 host.attach_mut().runner.runs.remove(&attempt);
@@ -484,6 +522,8 @@ fn upload_effects(
                 };
                 // Desktop's `onUploadError` toast: no action, gone after the region's 5 s.
                 host.toast_say(opencode_i18n::t!("prompt.toast.uploadFailed.title").into(), line);
+                tx.animated();
+                tx.follow_edge();
             }
         }
     }
@@ -518,7 +558,7 @@ pub fn pick_attachment_options(host: &dyn AttachmentsHost) -> rune::FileDialogOp
 pub fn handle_picked_attachment(host: &mut dyn AttachmentsHost, result: Result<Option<PathBuf>, String>, tx: &mut Tx) {
     match result {
         Ok(Some(path)) => {
-            tx.instant();
+            tx.animated();
             tx.follow_edge();
             attach_path(host, &path);
             if host.auto_focus_composer(tx) {

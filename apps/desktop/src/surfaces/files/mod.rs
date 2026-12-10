@@ -2,6 +2,7 @@
 
 pub use opencode_feature_files::*;
 
+pub(crate) mod pdf;
 pub(crate) mod reply;
 mod link_tip_stories;
 mod markdown_stories;
@@ -89,7 +90,7 @@ impl FilesHost for App {
     /// `sync.data.path.home`), as `App::tilde` reads it.
     fn home_directory(&self) -> std::borrow::Cow<'_, str> {
         let server = crate::servers::runtime::active(self);
-        if server.is_sidecar() {
+        if crate::servers::runtime::is_local_sidecar(server) {
             return self.home.as_str().into();
         }
         crate::servers::health::home(server).unwrap_or_default().into()
@@ -211,8 +212,83 @@ impl FilesHost for App {
         self.kernel.slots.get(&crate::panels::SIDE).focus.is_focused()
     }
 
+    fn visibility_stamp(&self) -> Option<u64> { reply::visibility_stamp(self) }
     fn active_file_tab(&self) -> Option<(String, Option<String>)> {
         App::active_file_tab(self)
+    }
+
+    fn visible_file_tabs(&self) -> Vec<(String, String)> {
+        let Some(view_sid) = self.active_session_id() else {
+            return Vec::new();
+        };
+        let panel_sid = self.panel_root(view_sid);
+        let side = self.kernel.slots.get(&crate::panels::SIDE);
+        let Some(st) = side.sessions.get(panel_sid) else {
+            return Vec::new();
+        };
+        let tabs = &st.tab_state.tabs;
+        let is_concrete_file = |k: &str| k.strip_prefix("file:").and_then(data::file_tab_path);
+        if !tabs.all.iter().any(|k| is_concrete_file(k).is_some()) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let push_key = |out: &mut Vec<(String, String)>, key: &str| {
+            if let Some(path) = is_concrete_file(key)
+                && !out.iter().any(|(_, p)| p == &path)
+            {
+                out.push((view_sid.to_owned(), path));
+            }
+        };
+        if self.narrow() {
+            if self.narrow_view().starts_with("file") {
+                let browsing = self
+                    .kernel
+                    .slots
+                    .get(&FILES)
+                    .sessions
+                    .get(view_sid)
+                    .is_some_and(|w| w.narrow == crate::files::narrow::NarrowFiles::Browse);
+                if !browsing {
+                    let selected = tabs
+                        .active
+                        .as_deref()
+                        .filter(|k| is_concrete_file(k).is_some() && tabs.all.iter().any(|t| t == k))
+                        .or_else(|| tabs.all.iter().map(String::as_str).find(|k| is_concrete_file(k).is_some()));
+                    if let Some(key) = selected {
+                        push_key(&mut out, key);
+                    }
+                }
+            }
+            return out;
+        }
+        let pane_tab = |pane: SessionPane| {
+            crate::panels::tabs::session_pane_tab(tabs, pane)
+                .filter(|k| tabs.all.iter().any(|t| t == k))
+                .or_else(|| {
+                    (pane != SessionPane::Side).then(|| {
+                        tabs.all
+                            .iter()
+                            .map(String::as_str)
+                            .find(|k| crate::panels::tabs::session_tab_pane(tabs, k) == pane)
+                    })?
+                })
+        };
+        if self.side_open() || self.fixture_run.stage.is_some() {
+            if let Some((sid, Some(path))) = self.active_file_tab() {
+                out.push((sid, path));
+            }
+            for pane in [SessionPane::Side, SessionPane::Split] {
+                if let Some(key) = pane_tab(pane) {
+                    push_key(&mut out, key);
+                }
+            }
+        }
+        if self.bottom_open()
+            && let Some(key) = pane_tab(SessionPane::Bottom)
+        {
+            push_key(&mut out, key);
+        }
+        out
     }
 
     fn files_tree_shown_session(&self) -> Option<String> {
@@ -354,6 +430,29 @@ impl FilesHost for App {
         crate::plugin_host::file_viewer(self, p, sid, directory, path)
     }
 
+    fn pdf_file_viewer(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+        bytes: Option<&std::sync::Arc<[u8]>>,
+        size: usize,
+    ) -> Option<El> {
+        Some(pdf::view(self, p, sid, path, bytes, size))
+    }
+
+    fn sync_pdf_preview(&mut self, sid: &str, path: &str, bytes: std::sync::Arc<[u8]>) {
+        pdf::sync_preview(self, sid, path, bytes);
+    }
+
+    fn close_pdf_preview(&mut self, sid: &str, path: &str) {
+        pdf::close_preview(self, sid, path);
+    }
+
+    fn forget_pdf_session(&mut self, sid: &str) {
+        pdf::forget_session(self, sid);
+    }
+
     fn opens_as_page(&self, path: &str) -> bool {
         App::opens_as_page_for_session(self, self.active_session_id(), path)
     }
@@ -447,12 +546,7 @@ impl App {
                 }
             } else if let Some((plugin, tab_id)) = act.split_once(':')
                 && let Some((_, other)) = plugins.running().find(|(_, p)| p.manifest.id == plugin)
-                && other.half.contribs.borrow().panels.iter().any(|p| {
-                    p.spec.id == tab_id
-                        && p.f("list").is_none()
-                        && p.f("enabled").is_none()
-                        && p.spec.enabled != Some(false)
-                })
+                && reply::active_non_file_tab_listed(self, plugins, other, plugin, tab_id, view_sid, stored)
             {
                 return None;
             }
@@ -626,8 +720,8 @@ impl App {
         open_link(self, sid, from, href, tx);
     }
 
-    pub fn reply_code_links(&self, body: &str, live: bool) -> Option<Rc<HashMap<String, Option<String>>>> {
-        reply_code_links(self, body, live)
+    pub fn reply_code_links(&self, session: &str, body: &str, live: bool) -> Option<Rc<HashMap<String, Option<String>>>> {
+        reply_code_links(self, session, body, live)
     }
 
     pub fn toggle_rendered(&mut self, sid: &str, path: &str, tx: &mut Tx) {
@@ -661,6 +755,7 @@ impl Feature<App> for FilesFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&FILES);
+        builder.register_slot(&pdf::PDF_PREVIEWS);
         builder.add_setup("files.waker", |s, w| s.kernel.slots.get_mut(&FILES).set_waker(w));
         // Precaution: reads `active_session_id()`, which `jobs.poll` closures may mutate.
         builder

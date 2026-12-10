@@ -15,60 +15,65 @@ use crate::plugin_host::ui::panel_cache::{ListedKeyRef, deps_may_reenter};
 use crate::plugin_host::ui::surfaces::stamp_surface_deps;
 
 #[inline]
-pub(super) fn cell<T>(t: &Tracked<T>) -> (u32, u64) {
+pub(super) fn cell<T>(t: &Tracked<T>) -> (u64, u64) {
     (Tracked::id(t), Tracked::version(t))
 }
 
 #[inline]
-fn slot<T: 'static>(app: &App, s: &'static opencode_kernel::Slot<T>) -> (u32, u64) {
+fn slot<T: 'static>(app: &App, s: &'static opencode_kernel::Slot<T>) -> (u64, u64) {
     (app.kernel.slots.cell_id(s), app.kernel.slots.version(s))
+}
+
+/// Shared O(1) structural inputs read by browser visibility, openers, and dependency version stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CoreBrowserStamp {
+    browser: (u64, u64),
+    side: (u64, u64),
+    route: (u64, u64),
+    tabs: (u64, u64),
+    sessions: (u64, u64),
+    launch: (u64, u64),
+    checkout: (u64, u64),
 }
 
 /// Exact O(1) input snapshot for unambiguous `sync_visible_browser_tabs_inner` fast exits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BrowserVisStamp {
-    browser: (u32, u64),
-    side: (u32, u64),
+    core: CoreBrowserStamp,
     panel_surfaces_gen: u64,
-    route: (u32, u64),
-    tabs: (u32, u64),
-    sessions: (u32, u64),
-    launch: (u32, u64),
-    checkout: (u32, u64),
-    settings_screen: (u32, u64),
-    plugins: (u32, u64),
+    settings_screen: (u64, u64),
+    plugins: (u64, u64),
     plugin_epoch: u64,
     contrib_epoch: u64,
     flags: u8,
 }
 
 /// Exact O(1) input snapshot for `App::sync_browser_openers`.
+pub(crate) type OpenersStamp = CoreBrowserStamp;
+
+/// Non-transcript inputs read by `transcript_busy_hash` for browser residency checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OpenersStamp {
-    browser: (u32, u64),
-    side: (u32, u64),
-    route: (u32, u64),
-    tabs: (u32, u64),
-    sessions: (u32, u64),
-    launch: (u32, u64),
-    checkout: (u32, u64),
+pub(crate) struct TranscriptBusyKey {
+    browser: (u64, u64),
+    rpc: (u64, u64),
+    stops: (u64, u64),
+    running: (u64, u64),
+    inboxes: (u64, u64),
+    starts: (u64, u64),
+    source: (u64, u64),
+    unsent: (u64, u64),
 }
 
-/// Exact O(1) input snapshot for `App::tick_browser_residency_at` / `browser_residency_wake_at`
-/// when `active_app_reviews` is empty.
+/// Exact input snapshot for `App::tick_browser_residency_at` / `browser_residency_wake_at`
+/// when `active_app_reviews` is empty. Uses per-browser-session `transcript_busy_hash` (not
+/// coarse `app.transcripts`) and `sessions_structural_version` (not `.cost`) so unrelated token
+/// streaming and usage ticks never re-scan browser tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResidencyWakeStamp {
-    browser: (u32, u64),
-    rpc: (u32, u64),
-    stops: (u32, u64),
-    running: (u32, u64),
-    inboxes: (u32, u64),
-    starts: (u32, u64),
-    transcripts: (u32, u64),
-    source: (u32, u64),
-    pending: (u32, u64),
-    sessions: (u32, u64),
-    unsent: (u32, u64),
+    busy_key: TranscriptBusyKey,
+    transcript_busy_hash: u64,
+    pending: (u64, u64),
+    sessions: (u64, u64),
     connected: bool,
 }
 
@@ -76,25 +81,23 @@ pub(crate) struct ResidencyWakeStamp {
 /// `overlay` is `Idle` and `active_app_reviews` is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BrowserVersionStamp {
-    browser: (u32, u64),
+    core: CoreBrowserStamp,
     status_seq: u64,
     icons_finished: usize,
     icons_sources_gen: usize,
     cookies_counted: (Option<usize>, Option<usize>),
     github_pr_gen: u64,
-    side: (u32, u64),
-    route: (u32, u64),
-    tabs: (u32, u64),
-    sessions: (u32, u64),
-    launch: (u32, u64),
-    checkout: (u32, u64),
-    embeds: (u32, u64),
+    embeds: (u64, u64),
     flags: u8,
 }
+
+type ResidencyBusyCache = (TranscriptBusyKey, (u64, u64), bool, u64);
 
 /// Interior-mutable idle poll caches stored on `BrowserVisibilityState` (zero fields on `App`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BrowserPollCache {
+    /// `(cell_id, last_raw_ver, effective_ver)` so pure CDP polls/pops never invalidate UI/tab stamps.
+    effective_browser_ver: Cell<(u64, u64, u64)>,
     /// Monotonic counter bumped whenever `BrowserPane::panel_surfaces` changes.
     pub(crate) panel_surfaces_gen: Cell<u64>,
     /// Last settled unambiguous visibility stamp (valid only when `CloseSlide::Idle`,
@@ -104,8 +107,11 @@ pub(crate) struct BrowserPollCache {
     pub(crate) openers_stamp: Cell<Option<OpenersStamp>>,
     /// Last settled `prune_browser_unseen` stamp (used only when `hard_hidden` and `!unseen.is_empty()`).
     pub(crate) unseen_stamp: Cell<Option<BrowserVisStamp>>,
-    /// Cached `(stamp, earliest_wake)` from `browser_residency_wake_at`.
+    /// Cached `(stamp, earliest_wake)` shared by `tick_browser_residency_at` and `browser_residency_wake_at`.
     pub(crate) residency_wake: Cell<Option<(ResidencyWakeStamp, Option<Instant>)>>,
+    /// Cached `(busy_key, transcripts_cell, any_inactive, hash)` so idle frames and the
+    /// `tick_browser_residency_at` -> `browser_residency_wake_at` pair are O(1).
+    pub(crate) residency_transcript_busy: Cell<Option<ResidencyBusyCache>>,
     /// Cached `(stamp, hash)` for `plugin_host::native::browser::version(app)`.
     pub(crate) dep_version: Cell<Option<(BrowserVersionStamp, u64)>>,
 }
@@ -117,6 +123,49 @@ impl BrowserPollCache {
     }
 }
 
+/// Effective `(cell_id, version)` for `app.workspace_panes.browser`, absorbing pure CDP
+/// dequeue/poll version bumps that mutated zero visible UI or tab metadata.
+#[inline]
+pub(crate) fn effective_browser_cell(app: &App) -> (u64, u64) {
+    let (id, raw) = cell(&app.workspace_panes.browser);
+    let slot = &Tracked::untracked(&app.workspace_panes.browser).visibility.cache.effective_browser_ver;
+    let (cid, last_raw, eff) = slot.get();
+    if cid == id && last_raw == raw {
+        (id, eff)
+    } else {
+        slot.set((id, raw, raw));
+        (id, raw)
+    }
+}
+
+/// Absorbs a `Tracked<BrowserPane>` version bump caused strictly by a CDP-only operation
+/// (`poll_slice` with zero non-CDP mutations, or `pop_cdp_event`), preserving any earlier
+/// unabsorbed mutation between `last_raw` and `pre_ver`.
+#[inline]
+pub(crate) fn absorb_cdp_only_bump(app: &App, pre_ver: u64, post_ver: u64) {
+    if pre_ver == post_ver {
+        return;
+    }
+    let id = Tracked::id(&app.workspace_panes.browser);
+    let slot = &Tracked::untracked(&app.workspace_panes.browser).visibility.cache.effective_browser_ver;
+    let (cid, last_raw, eff) = slot.get();
+    let base_eff = if cid == id && last_raw == pre_ver { eff } else { pre_ver };
+    slot.set((id, post_ver, base_eff));
+}
+
+#[inline]
+fn core_stamp(app: &App) -> CoreBrowserStamp {
+    CoreBrowserStamp {
+        browser: effective_browser_cell(app),
+        side: crate::panels::structural_version(app),
+        route: cell(&app.route),
+        tabs: cell(&app.tabs),
+        sessions: crate::session_cost::sessions_structural_version(app),
+        launch: cell(&app.launch),
+        checkout: cell(app.checkout.tracked()),
+    }
+}
+
 pub(crate) fn vis_stamp(app: &App) -> BrowserVisStamp {
     let browser = Tracked::untracked(&app.workspace_panes.browser);
     let plugins = Tracked::untracked(&app.plugins);
@@ -125,14 +174,8 @@ pub(crate) fn vis_stamp(app: &App) -> BrowserVisStamp {
         | (u8::from(Tracked::untracked(&app.settings).shared_side_panel) << 2)
         | (u8::from(plugins.mcp_calls.borrow().is_empty()) << 3);
     BrowserVisStamp {
-        browser: cell(&app.workspace_panes.browser),
-        side: slot(app, &crate::panels::SIDE),
+        core: core_stamp(app),
         panel_surfaces_gen: browser.visibility.cache.panel_surfaces_gen.get(),
-        route: cell(&app.route),
-        tabs: cell(&app.tabs),
-        sessions: cell(&app.sessions),
-        launch: cell(&app.launch),
-        checkout: cell(app.checkout.tracked()),
         settings_screen: slot(app, &crate::settings::SETTINGS_SCREEN),
         plugins: cell(&app.plugins),
         plugin_epoch: crate::plugin_host::epoch(),
@@ -142,30 +185,78 @@ pub(crate) fn vis_stamp(app: &App) -> BrowserVisStamp {
 }
 
 pub(crate) fn openers_stamp(app: &App) -> OpenersStamp {
-    OpenersStamp {
-        browser: cell(&app.workspace_panes.browser),
-        side: slot(app, &crate::panels::SIDE),
-        route: cell(&app.route),
-        tabs: cell(&app.tabs),
-        sessions: cell(&app.sessions),
-        launch: cell(&app.launch),
-        checkout: cell(app.checkout.tracked()),
+    core_stamp(app)
+}
+
+fn transcript_busy_hash(app: &App, busy_key: TranscriptBusyKey) -> u64 {
+    let browser = Tracked::untracked(&app.workspace_panes.browser);
+    let cache = &browser.visibility.cache.residency_transcript_busy;
+    let transcripts_cell = cell(&app.transcripts);
+    let host = &browser.host;
+    let tab_inactive = |id: u64| host.tab(id).is_some_and(|t| t.residency().inactive_since().is_some());
+    if let Some((prev_key, prev_t, prev_inactive, prev_hash)) = cache.get()
+        && prev_key == busy_key
+    {
+        if prev_t == transcripts_cell {
+            return prev_hash;
+        }
+        if !prev_inactive {
+            cache.set(Some((busy_key, transcripts_cell, false, prev_hash)));
+            return prev_hash;
+        }
+        if prev_t.0 == transcripts_cell.0
+            && let Some(ids) = app.transcript_edits.edited_sessions(transcripts_cell.0, prev_t.1, transcripts_cell.1)
+        {
+            let rpc = app.kernel.slots.untracked(&super::rpc::BROWSER_RPC);
+            let touches_inactive = ids.iter().any(|&sid| {
+                browser.session_tabs.get(sid).is_some_and(|tids| tids.iter().copied().any(tab_inactive))
+                    || rpc.has_wire_tab_for(sid, tab_inactive)
+            });
+            if !touches_inactive {
+                cache.set(Some((busy_key, transcripts_cell, true, prev_hash)));
+                return prev_hash;
+            }
+        }
     }
+    let any_inactive = host.tabs().iter().any(|t| t.residency().inactive_since().is_some());
+    if !any_inactive {
+        cache.set(Some((busy_key, transcripts_cell, false, 0)));
+        return 0;
+    }
+    fn hash_one(v: impl Hash) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+    let (mut owner_xor, mut owner_cnt) = (0u64, 0u32);
+    for (sid, tids) in &browser.session_tabs {
+        if tids.iter().copied().any(tab_inactive) && app.session_busy(sid) {
+            owner_xor ^= hash_one(sid.as_str());
+            owner_cnt = owner_cnt.wrapping_add(1);
+        }
+    }
+    let (rpc_xor, rpc_cnt) = app.kernel.slots.untracked(&super::rpc::BROWSER_RPC).busy_wire_summary(app, tab_inactive);
+    let out = hash_one((owner_xor, owner_cnt, rpc_xor, rpc_cnt));
+    cache.set(Some((busy_key, transcripts_cell, true, out)));
+    out
 }
 
 pub(crate) fn residency_wake_stamp(app: &App, connected: bool) -> ResidencyWakeStamp {
-    ResidencyWakeStamp {
-        browser: cell(&app.workspace_panes.browser),
+    let busy_key = TranscriptBusyKey {
+        browser: effective_browser_cell(app),
         rpc: slot(app, &super::rpc::BROWSER_RPC),
         stops: cell(&app.stops),
         running: cell(&app.running),
         inboxes: cell(&app.inboxes),
         starts: cell(&app.queue.starts),
-        transcripts: cell(&app.transcripts),
         source: cell(&app.source),
-        pending: cell(&app.pending),
-        sessions: cell(&app.sessions),
         unsent: cell(&app.unsent),
+    };
+    ResidencyWakeStamp {
+        busy_key,
+        transcript_busy_hash: transcript_busy_hash(app, busy_key),
+        pending: cell(&app.pending),
+        sessions: crate::session_cost::sessions_structural_version(app),
         connected,
     }
 }
@@ -175,18 +266,12 @@ pub(crate) fn browser_version_stamp(app: &App, github_pr_gen: u64, browser_edito
     let flags = u8::from(Tracked::untracked(&app.composer).focused)
         | (u8::from(browser_editor_focused) << 1);
     BrowserVersionStamp {
-        browser: cell(&app.workspace_panes.browser),
+        core: core_stamp(app),
         status_seq: browser.host.status_seq(),
         icons_finished: browser.app_icons.finished(),
         icons_sources_gen: browser.app_icons.sources.generation(),
         cookies_counted: browser.cookies.counted(),
         github_pr_gen,
-        side: slot(app, &crate::panels::SIDE),
-        route: cell(&app.route),
-        tabs: cell(&app.tabs),
-        sessions: cell(&app.sessions),
-        launch: cell(&app.launch),
-        checkout: cell(app.checkout.tracked()),
         embeds: slot(app, &crate::plugin_host::native::embeds::EMBEDS),
         flags,
     }

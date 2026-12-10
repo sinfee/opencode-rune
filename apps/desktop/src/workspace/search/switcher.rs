@@ -17,6 +17,21 @@ use crate::{App, Route, Source};
 
 pub(crate) static SWITCHER: Slot<Switcher> = Slot::new();
 
+/// Whether any session-search surface in this window is open or active (untracked read for quiet
+/// periodic memory maintenance; mirrors `search_index::is_wanted`).
+pub(crate) fn is_search_open(s: &App) -> bool {
+    let palette = s
+        .kernel
+        .slots
+        .try_untracked(&SWITCHER)
+        .is_some_and(|sw| sw.is_open() && sw.mode != SwitcherMode::Commands);
+    let home = matches!(rune::Tracked::untracked(&s.route), Route::Home) && {
+        let search = rune::Tracked::untracked(&s.search);
+        search.focused || !search.text.is_empty()
+    };
+    palette || home
+}
+
 impl SwitcherHost for App {
     fn switcher(&self) -> &Switcher {
         self.kernel.slots.get(&SWITCHER)
@@ -62,7 +77,7 @@ impl SwitcherHost for App {
         (App::used_projects(self), App::other_projects(self))
     }
 
-    fn sessions_version(&self) -> (u32, u64) {
+    fn sessions_version(&self) -> (u64, u64) {
         (
             rune::Tracked::id(&self.sessions),
             rune::Tracked::version(&self.sessions)
@@ -70,7 +85,7 @@ impl SwitcherHost for App {
         )
     }
 
-    fn projects_version(&self) -> (u32, u64) {
+    fn projects_version(&self) -> (u64, u64) {
         (rune::Tracked::id(&self.projects), rune::Tracked::version(&self.projects))
     }
 
@@ -139,16 +154,16 @@ impl SwitcherHost for App {
         let count = usable.len();
         let mut out = Vec::new();
         for key in usable.into_iter().filter(|k| *k != active) {
-            let tag = (count >= 2 && !key.is_sidecar()).then(|| crate::servers::registry::label_of(self, &key));
+            let tag = (count >= 2 && !crate::servers::runtime::is_local_sidecar(&key)).then(|| crate::servers::registry::label_of(self, &key));
             let read = |s: &mut App| {
                 let conn = match &*s.source {
                     Source::Live { server, .. } => Some(server.clone()),
                     Source::Fixture => None,
                 };
                 let known: Vec<SessionInfo> = s.sessions.iter().filter(|i| i.parent.is_none()).cloned().collect();
-                let indexed: std::collections::HashMap<String, (i64, i64)> = known
+                let indexed: std::collections::HashMap<std::sync::Arc<str>, (i64, i64)> = known
                     .iter()
-                    .map(|i| (i.id.clone(), (s.recent_page.active_ms(i), i.idle.unwrap_or(0))))
+                    .map(|i| (i.id.clone_arc(), (s.recent_page.active_ms(i), i.idle.unwrap_or(0))))
                     .collect();
                 let used: Vec<Project> = s.used_projects().into_iter().cloned().collect();
                 let other: Vec<Project> = s.other_projects().into_iter().cloned().collect();
@@ -269,7 +284,7 @@ impl SwitcherHost for App {
     }
 
     fn before_switcher_open(&mut self) -> bool {
-        // The palette lists the commands a plugin offers as their `enabled` and `hidden` say.
+        // Wake only dormant plugins whose `enabled`/`hidden` callbacks are not evaluated natively.
         crate::plugin_host::dormant::wake_kind(self, "commands", &["enabled", "hidden"]);
         let restore = self.composer.focused || self.kernel.slots.get(&crate::project_switcher::PROJECT_SWITCHER).restore_composer();
         self.close_picker(false);
@@ -283,7 +298,7 @@ impl SwitcherHost for App {
     }
 
     fn after_switcher_close(&mut self, restore_composer: bool) {
-        self.composer.focused = restore_composer;
+        self.composer.focused = restore_composer && self.has_composer();
     }
 
     fn prefetch_session(&self, id: &str) {
@@ -511,7 +526,7 @@ impl Feature<App> for SwitcherFeature {
             OverlayRegistration::<App>::new(OVERLAY_ID)
                 .with_render(crate::overlays::layer::SWITCHER, |s, cx| {
                     if s.kernel.slots.get(&SWITCHER).is_open() {
-                        let p = crate::palette::pal(s.dark(cx));
+                        let p = &crate::palette::pal(s.dark(cx));
                         view(s, p, cx).into()
                     } else {
                         Vec::new()
@@ -527,7 +542,7 @@ impl Feature<App> for SwitcherFeature {
             OverlayRegistration::<App>::new(PROJECT_OVERLAY_ID)
                 .with_render(crate::overlays::layer::SWITCHER, |s, cx| {
                     if s.kernel.slots.get(&crate::project_switcher::PROJECT_SWITCHER).is_open() {
-                        let p = crate::palette::pal(s.dark(cx));
+                        let p = &crate::palette::pal(s.dark(cx));
                         project::view(s, p, cx).into()
                     } else {
                         Vec::new()

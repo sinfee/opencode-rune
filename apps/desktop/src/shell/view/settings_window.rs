@@ -22,7 +22,7 @@ pub(crate) fn window_title() -> String {
 
 /// Dedicated Settings window layout (`SettingsWindowShell`).
 pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
-    let p = pal(s.dark(cx));
+    let p = &pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
     cx.reduced_motion(*s.appearance_state.reduced_motion);
     let zoom = (*s.zoom).clamp(0.25, 4.0);
@@ -64,7 +64,7 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
         titlebar_height(zoom) / zoom
     };
     let top_inset = if custom_titlebar { 0.0 } else { 8.0 };
-    let (bottom, right) = super::resolve_window_slots(s, p, cx, None, top_inset, 0.0, bar_h);
+    let (bottom, right) = super::resolve_window_slots(s, p, cx, false, top_inset, 0.0, bar_h);
     let settings_sz = cx.layout_size("panel").map_or((0.0, 0.0), |[w, h]| (w, h));
     let panel = col()
         .key("panel")
@@ -77,7 +77,7 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .fill(p.bg_base)
         .elevate(p.raised)
         .clip_soft(0.0)
-        .child(crate::settings::page(s, p, settings_sz));
+        .child(super::settings_region(s, p, settings_sz));
     // Same unconditional tree shape as `shell()`: toggling `window.right` or `window.bottom`
     // never moves `window-main` under a new element path or resets scroll positions.
     // `window-main` MUST omit `.w_full()` inside the flex row so `plugin-window-right` fits.
@@ -100,13 +100,7 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 .pb(8.0)
                 .child(panel),
         )
-        .children((!right.elements.is_empty()).then(|| {
-            row()
-                .key("plugin-window-right")
-                .h_full()
-                .pt(top_inset)
-                .children(right.elements)
-        }));
+        .children(right.elements);
     col()
         .key("window-column")
         .w_full()
@@ -114,10 +108,5 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .fill(p.bg_deep)
         .children(titlebar)
         .child(body)
-        .children((!bottom.elements.is_empty()).then(|| {
-            col()
-                .key("plugin-window-bottom")
-                .w_full()
-                .children(bottom.elements)
-        }))
+        .children(bottom.elements)
 }

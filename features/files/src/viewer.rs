@@ -17,7 +17,7 @@ use opencode_ui::palette::Pal;
 use opencode_ui::style::{UI, UI_MED, UI_SMALL};
 
 use crate::markdown::{self, READ_ICON};
-use crate::{FilesHost, FilesPane, SessionFiles, html, image, label_find, links, table_view, trace, video};
+use crate::{FilesHost, FilesPane, SessionFiles, html, image, label_find, links, pdf, table_view, trace, video};
 use toolbar::{META_MIN_W, artifact_toolbar, open_in_button, picture_meta, tool};
 
 const INSTANT: Anim = Anim::INSTANT;
@@ -91,8 +91,10 @@ pub fn files_main<H: FilesHost + PopupHost + 'static>(
     let rendered = markdown::shows_rendered(ws, path);
     let previewable = ws.previewable(path);
     let picture = image::showing(ws, path);
-    // A picture or a video shows on its stage, with no lines to find or wrap.
-    let lines = picture.is_none() && !ws.videos.contains_key(path);
+    let evicted_picture = picture.is_none().then(|| image::evicted(ws, path)).flatten();
+    let pdf_doc = ws.pdfs.get(path);
+    // A picture, video, or inline PDF shows on its own stage, with no code lines to find or wrap.
+    let lines = picture.is_none() && evicted_picture.is_none() && !ws.videos.contains_key(path) && pdf_doc.is_none();
     let wrap_on = doc.is_some_and(|d| d.wrap());
     let find_on = doc.is_some_and(|d| d.find_open());
     let sel_badge = doc.filter(|_| !rendered).and_then(|d| d.selection()).map(|sel| {
@@ -148,9 +150,15 @@ pub fn files_main<H: FilesHost + PopupHost + 'static>(
         .hover_motion(INSTANT, INSTANT)
         .child(crumb)
         .children(
-            picture
-                .filter(|_| s.files().stage_size.get()[0] > META_MIN_W)
-                .map(|img| picture_meta(p, img.meta())),
+            (s.files().stage_size.get()[0] > META_MIN_W)
+                .then(|| {
+                    picture
+                        .map(image::FileImage::meta)
+                        .or_else(|| evicted_picture.map(image::EvictedImage::meta))
+                        .or_else(|| pdf_doc.map(pdf::FilePdf::meta))
+                })
+                .flatten()
+                .map(|items| picture_meta(p, items)),
         )
         .children(s.opens_as_page(path).then(|| {
             let (sid, at) = (session_id.to_owned(), path.to_owned());
@@ -247,23 +255,32 @@ pub fn code_area<H: FilesHost + PopupHost + 'static>(
     let previewable = ws.previewable(path);
     // A picture shows on its stage, which has no lines to find or wrap.
     let picture = image::showing(ws, path);
+    let evicted_picture = picture.is_none().then(|| image::evicted(ws, path)).flatten();
     let clip = ws.videos.get(path);
+    let pdf_doc = ws.pdfs.get(path);
     let mut out = col().key("files-code-area").grow(1.0).min_w(0.0).min_h(0.0).w_full();
     // A plugin's file viewer (`FileViewer`) shows the kinds of file it takes.
     let plugin_view = s.plugin_file_viewer(p, session_id, &links::link_directory(s, session_id), path);
     // `artifact-view-machine.ts` at 9ca3daec38: ordinary text has fixed source mode.
     // It shares the artifact toolbar's content actions with switchable previews.
     let loaded = doc.is_some_and(|d| d.content().has_content());
-    let toolbar = artifact && (loaded || picture.is_some() || clip.is_some() || plugin_view.is_some());
+    let toolbar = artifact && (loaded || picture.is_some() || evicted_picture.is_some() || clip.is_some() || pdf_doc.is_some() || plugin_view.is_some());
     if toolbar {
         let source = previewable
             || (picture.is_none()
+                && evicted_picture.is_none()
                 && clip.is_none()
+                && pdf_doc.is_none()
                 && plugin_view.is_none()
                 && doc.is_some_and(|d| d.content().is_text()));
-        let meta = picture
-            .filter(|_| s.files().stage_size.get()[0] > META_MIN_W)
-            .map(|img| img.meta());
+        let meta = (s.files().stage_size.get()[0] > META_MIN_W)
+            .then(|| {
+                picture
+                    .map(image::FileImage::meta)
+                    .or_else(|| evicted_picture.map(image::EvictedImage::meta))
+                    .or_else(|| pdf_doc.map(pdf::FilePdf::meta))
+            })
+            .flatten();
         let menu_open = s.popup().open_at("files-artifact-menu");
         let root = s.session_directory(session_id).unwrap_or("");
         let tb_hash = {
@@ -340,10 +357,25 @@ pub fn code_area<H: FilesHost + PopupHost + 'static>(
     if let Some(img) = picture {
         return out.child(image::stage(s, p, img));
     }
+    if evicted_picture.is_some() {
+        if s.is_live() && s.session_directory(session_id).is_some_and(|d| !d.is_empty()) {
+            let is_vis = s.visible_file_tabs().iter().any(|(sid, p)| sid == session_id && p == path);
+            if is_vis || (s.side_open() && !ws.tab_opened.contains(path)) {
+                s.files_untracked().request_mounted_image(session_id, path);
+            }
+        }
+        return out.child(image::evicted_stage(p));
+    }
     // A failed decode renders a dedicated unsupported-format stage inside `video::stage` with
     // open-in-browser / reveal actions rather than downloading the full file as binary.
     if let Some(v) = clip {
         return out.child(video::stage(s, p, session_id, path, v));
+    }
+    if let Some(pdf_doc) = pdf_doc {
+        if let Some(view) = s.pdf_file_viewer(p, session_id, path, pdf_doc.bytes.as_ref(), pdf_doc.size) {
+            return out.child(view);
+        }
+        return out.child(pdf::fallback_stage(s, p, path, pdf_doc.size));
     }
     if rendered && markdown::is_markdown(path) && let Some(d) = doc {
         return out.child(over(

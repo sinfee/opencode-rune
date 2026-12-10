@@ -7,66 +7,108 @@
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use opencode_plugin_runtime::bindings::{Encoded, HostHandle, services::browser as binding};
 use opencode_plugin_runtime::js::{
-    Completer, Data, HostCtx, JsError, JsResult, Val, arg_str, arg_str_vec, arg_val, async_method,
-    data_to_val, map, method, record,
+    Completer, Data, HostCtx, JsError, JsResult, Val, arg_str, async_method, data_to_val, map,
+    method, record,
 };
+use opencode_plugin_spec as spec;
 use rune::{El, Ime, col};
 use rune_psychoscript::NodeArgs;
 
 use crate::App;
 use crate::plugin_host::cx::{self, Dep};
-use crate::plugin_host::services::lazy_signals;
+use crate::plugin_host::services::{lazy_signals, spec_half};
 use crate::plugin_host::vm::Vmx;
 
 const UNSUPPORTED: &str = "The browser isn't available on this platform yet in OpenCode (Rune)";
 
-pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    method(ctx, obj, "Tabs", |ctx, _| {
+struct WebBrowserHost;
+
+impl binding::Service for WebBrowserHost {
+    fn tabs(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        _session_id: Option<String>,
+    ) -> JsResult<Encoded<Vec<HostHandle<spec::BrowserTab>>>> {
         cx::read(Dep::Browser);
-        Ok(ctx.new_array(0))
-    });
-    method(ctx, obj, "Get", |_, _| {
+        Ok(Encoded::Value(Vec::new()))
+    }
+
+    fn get(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        _id: String,
+    ) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);
-        Ok(Val::NULL)
-    });
-    method(ctx, obj, "List", |ctx, args| {
-        let _sid = arg_str(ctx, args, 0)?;
-        let open = if arg_val(args, 1).is_nullish() {
-            Vec::new()
-        } else {
-            arg_str_vec(ctx, args, 1)?
-        };
+        Ok(None)
+    }
+
+    fn list(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        _session_id: String,
+        open: Option<Vec<String>>,
+    ) -> JsResult<Encoded<Vec<spec::BrowserTabInfo>>> {
         cx::read(Dep::Browser);
-        let rows = open
+        let rows: Vec<spec::BrowserTabInfo> = open
+            .unwrap_or_default()
             .into_iter()
-            .map(|raw| {
-                map([
-                    ("id", Data::String(raw)),
-                    ("url", Data::String(String::new())),
-                    ("title", Data::String(String::new())),
-                    ("open", Data::Bool(false)),
-                ])
+            .map(|raw| spec::BrowserTabInfo {
+                id: raw,
+                url: String::new(),
+                title: String::new(),
+                open: false,
             })
             .collect();
-        Ok(data_to_val(ctx, &Data::List(rows)))
-    });
-    method(ctx, obj, "Active", |_, _| {
+        Ok(Encoded::Value(rows))
+    }
+
+    fn active(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        _session_id: String,
+    ) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);
-        Ok(Val::NULL)
-    });
-    method(ctx, obj, "Selected", |_, _| {
+        Ok(None)
+    }
+
+    fn selected(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        _session_id: Option<String>,
+    ) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);
-        Ok(Val::NULL)
-    });
-    method(ctx, obj, "Focused", |_, _| {
+        Ok(None)
+    }
+
+    fn focused(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);
-        Ok(Val::NULL)
-    });
-    method(ctx, obj, "Available", |_, _| {
+        Ok(None)
+    }
+
+    fn available(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
         cx::read(Dep::Browser);
-        Ok(Val::bool(false))
-    });
+        Ok(false)
+    }
+
+    fn normalize_url(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        _url: String,
+        _session_id: Option<String>,
+    ) -> JsResult<Encoded<String>> {
+        Err(JsError::runtime(UNSUPPORTED))
+    }
+
+    fn prepare(&self, _ctx: &mut HostCtx<'_>, _seconds: Option<f64>) -> JsResult<()> {
+        Ok(())
+    }
+}
+
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(WebBrowserHost))?;
+
     method(ctx, obj, "SessionLinks", |ctx, _| {
         cx::read(Dep::Browser);
         Ok(ctx.new_array(0))
@@ -93,8 +135,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
             ]),
         ))
     });
-    method(ctx, obj, "NormalizeUrl", |_, _| Err(JsError::runtime(UNSUPPORTED)));
-    method(ctx, obj, "Prepare", |_, _| Ok(Val::UNDEFINED));
+
     method(ctx, obj, "TakeAppLinkReview", |_, _| Ok(Val::NULL));
     method(ctx, obj, "HistoryPrepare", |_, _| Ok(Val::UNDEFINED));
     method(ctx, obj, "HistorySearch", |ctx, _| Ok(ctx.new_array(0)));

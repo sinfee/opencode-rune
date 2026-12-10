@@ -1,7 +1,8 @@
 //! Desktop host adapter for `opencode-feature-office` (`features/office`).
 
 pub use opencode_feature_office::{
-    Kind, MAX_BYTES, OfficeCompositor, OfficeEnv, configure, engine, pages, poll, quit, sheet, status,
+    Kind, MAX_BYTES, OfficeCompositor, OfficeEnv, configure, engine, gpu_lane, memory_bytes, on_rest, pages, poll,
+    quit, sheet, status,
 };
 
 use opencode_kernel::{Feature, KernelBuilder};
@@ -51,7 +52,19 @@ pub mod registry {
     }
 }
 
-impl opencode_feature_office::OfficeHost for App {}
+impl opencode_feature_office::OfficeHost for App {
+    fn check_for_updates(&mut self) {
+        if crate::updater::shared_enabled() {
+            crate::updater::check_with_dialog(self);
+        }
+    }
+}
+
+/// Whether any Office document currently retains document bytes or decoded RGBA bitmaps.
+pub fn is_open() -> bool {
+    let (docs, bitmaps) = memory_bytes();
+    docs > 0 || bitmaps > 0
+}
 
 /// Wires desktop's cache directory and wall clock into the Office feature crate once at startup.
 pub fn init() {
@@ -153,5 +166,8 @@ impl Feature<App> for OfficeFeature {
         office_poll.after("updater.poll");
         #[cfg(target_arch = "wasm32")]
         let _ = office_poll;
+        builder.add_rest("office.rest", |_, _| {
+            let _ = on_rest();
+        });
     }
 }

@@ -238,6 +238,11 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         let _ = abs_path;
     }
 
+    /// Structural visibility stamp covering active/visible file tabs, side/bottom/narrow
+    /// state, and session/server routing so quiet `poll_files` frames do zero allocations.
+    fn visibility_stamp(&self) -> Option<u64> {
+        None
+    }
     /// Whether the side panel region is currently open.
     fn side_open(&self) -> bool {
         false
@@ -253,6 +258,14 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Returns `(session_id, Some(file_path) | None /* file:open */)` when a `file:*` tab is active & visible.
     fn active_file_tab(&self) -> Option<(String, Option<String>)> {
         None
+    }
+    /// Returns `(session_id, file_path)` for every concrete `file:` tab currently visible on
+    /// screen across all open panes (`Side`, `Split`, `Bottom`, and narrow Files view).
+    fn visible_file_tabs(&self) -> Vec<(String, String)> {
+        self.active_file_tab()
+            .and_then(|(sid, path)| Some((sid, path?)))
+            .into_iter()
+            .collect()
     }
     /// Returns the session whose workspace file tree is currently visible on screen
     /// (wide Files tab with its sidebar open or `file:open` launcher, or narrow Files tree view).
@@ -320,6 +333,30 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn plugin_file_viewer(&self, p: &Pal, sid: &str, directory: &str, path: &str) -> Option<El> {
         let _ = (p, sid, directory, path);
         None
+    }
+    /// Returns the host's inline PDF viewer element for `(sid, path)`, if supported.
+    fn pdf_file_viewer(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+        bytes: Option<&std::sync::Arc<[u8]>>,
+        size: usize,
+    ) -> Option<El> {
+        let _ = (p, sid, path, bytes, size);
+        None
+    }
+    /// Registers or refreshes bounded PDF bytes for inline preview of `(sid, path)`.
+    fn sync_pdf_preview(&mut self, sid: &str, path: &str, bytes: std::sync::Arc<[u8]>) {
+        let _ = (sid, path, bytes);
+    }
+    /// Tears down any active inline PDF preview for `(sid, path)` and revokes its grant.
+    fn close_pdf_preview(&mut self, sid: &str, path: &str) {
+        let _ = (sid, path);
+    }
+    /// Tears down all active inline PDF previews owned by session `sid`.
+    fn forget_pdf_session(&mut self, sid: &str) {
+        let _ = sid;
     }
 
     /// Whether workspace-relative `path` should open as a live page in the embedded browser pane.

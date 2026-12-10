@@ -139,9 +139,9 @@ pub trait SwitcherHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         (Vec::new(), Vec::new())
     }
     /// Tracked `(id, version)` pair for the host's sessions list.
-    fn sessions_version(&self) -> (u32, u64);
+    fn sessions_version(&self) -> (u64, u64);
     /// Tracked `(id, version)` pair for the host's projects list.
-    fn projects_version(&self) -> (u32, u64);
+    fn projects_version(&self) -> (u64, u64);
 
     // Active route, clock & layout
     fn is_home(&self) -> bool;
@@ -356,6 +356,13 @@ impl Default for Switcher {
 impl Switcher {
     pub fn is_open(&self) -> bool {
         matches!(self.phase, SwitcherPhase::Open { .. })
+    }
+
+    /// True when the switcher is open or has a pending fixture find or archive-restore timer.
+    pub fn needs_poll(&self) -> bool {
+        self.is_open()
+            || self.fixture_find.is_some()
+            || !matches!(self.restore, Restore::Idle)
     }
 
     pub fn set_waker(&mut self, waker: Waker) {

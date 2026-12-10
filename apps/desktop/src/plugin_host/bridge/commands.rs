@@ -18,7 +18,7 @@ use crate::App;
 use crate::keymap::Section;
 use crate::plugin_host::icons::intern;
 use crate::plugin_host::services;
-use crate::plugin_host::{app_half, dormant, panels, plugin};
+use crate::plugin_host::{Life, Tier, app_half, dormant, panels, plugin};
 
 /// Runs `f(...args)` of plugin `i` as a task, then carries out what it asked for.
 pub fn spawn(app: &mut App, i: usize, f: &JsFn, args: &[Data], tx: &mut Tx) {
@@ -91,19 +91,29 @@ pub fn all(app: &App) -> Vec<Cmd> {
 }
 
 /// Command `key`'s flag `name` (`enabled`, `hidden`): its function's answer ([`cx::answer`]),
-/// else its value, else `default`.
+/// else a native predicate for a dormant bundled plugin, else its value, else `default`.
 fn flag(app: &App, i: usize, key: &str, name: &str, f: Option<&JsFn>, value: Option<bool>, default: bool) -> bool {
-    let (Some(f), Some(script)) = (f, app.plugins.list[i].adopted_script()) else { return value.unwrap_or(default) };
-    if script.is_entered() {
-        return value.unwrap_or(default);
+    let p = &app.plugins.list[i];
+    if let (Some(f), Some(script)) = (f, p.adopted_script()) {
+        if script.is_entered() {
+            return value.unwrap_or(default);
+        }
+        let answer = cx::answer(app, p.half.surface_version(Some(script)), format!("command:{key}:{name}"), || {
+            script.eval_fn(f, &[]).map_or(Data::Nil, |d| Data::Bool(data_truthy(&d)))
+        });
+        return match answer {
+            Data::Bool(b) => b,
+            _ => default,
+        };
     }
-    let answer = cx::answer(app, app.plugins.list[i].half.surface_version(Some(script)), format!("command:{key}:{name}"), || {
-        script.eval_fn(f, &[]).map_or(Data::Nil, |d| Data::Bool(data_truthy(&d)))
-    });
-    match answer {
-        Data::Bool(b) => b,
-        _ => default,
+    if p.tier == Tier::Bundled
+        && matches!(p.life, Life::Dormant)
+        && dormant::recorded_fn(app, &p.manifest.id, "commands", key, name)
+        && let Some(answer) = super::command_flags::evaluate(app, &p.manifest.id, key, name)
+    {
+        return answer;
     }
+    value.unwrap_or(default)
 }
 
 pub fn section(s: opencode_plugin_spec::CommandSection) -> Section {
@@ -332,6 +342,10 @@ thread_local! {
 /// Answers the MCP calls whose tools ran past their time, and asks for a wake at the next
 /// deadline; true when one was answered.
 pub fn expire_calls(app: &mut App, tx: &mut Tx) -> bool {
+    if rune::Tracked::untracked(&app.plugins).mcp_calls.borrow().is_empty() {
+        MCP_WAKE.with(|c| if !matches!(c.get(), McpWake::Idle) { c.set(McpWake::Idle); });
+        return false;
+    }
     let now = rune::time::Instant::now();
     // Borrowed through `&App`: reaching the cell through `&mut` would mark the plugin host changed
     // on every poll, and stamps and views that read it would rerun every frame.
@@ -354,9 +368,9 @@ pub fn expire_calls(app: &mut App, tx: &mut Tx) -> bool {
     any
 }
 
-/// Effective keybind for plugin command `c`: Settings › Shortcuts override if set, else its default.
-fn effective_keybind(c: &Cmd) -> Option<&Keybind> {
-    crate::keymap::overrides::command(c.id).or(c.keybind.as_ref())
+/// Whether plugin command `c`'s effective keybind (Settings › Shortcuts override, else default) matches `ev`.
+fn effective_keybind_matches(c: &Cmd, ev: &KeyEvent, tx: &Tx) -> bool {
+    crate::keymap::overrides::command(c.id).as_deref().or(c.keybind.as_ref()).is_some_and(|k| k.matches_tx(ev, tx))
 }
 
 /// A plugin command's keybind.
@@ -367,7 +381,7 @@ pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let hits: Vec<&'static str> = all(app)
         .into_iter()
-        .filter(|c| offered(app, c) && effective_keybind(c).is_some_and(|k| k.matches_tx(ev, tx)) && (!plain || c.editable || tx.focused().is_none()))
+        .filter(|c| offered(app, c) && effective_keybind_matches(c, ev, tx) && (!plain || c.editable || tx.focused().is_none()))
         .map(|c| c.id)
         .collect();
     hits.into_iter().any(|id| run(app, id, None, tx))
@@ -381,14 +395,7 @@ pub fn takes_chord(app: &App, ev: &KeyEvent, tx: &Tx) -> bool {
     if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
         return false;
     }
-    all(app).iter().any(|c| {
-        // Dormant browser pane-scoped commands (`enabled = function() return Browser:Focused() ~= nil end`)
-        // cannot fire while the browser plugin is asleep; `browser.open` has no `enabled` fn and still wakes it.
-        if c.id.starts_with("browser.") && dormant::recorded_fn(app, "browser", "commands", c.id, "enabled") {
-            return false;
-        }
-        offered(app, c) && effective_keybind(c).is_some_and(|k| k.matches_tx(ev, tx))
-    })
+    all(app).iter().any(|c| offered(app, c) && effective_keybind_matches(c, ev, tx))
 }
 
 /// A chord (with Ctrl, Alt or the primary key) of a command of a plugin with panels, ahead of the
@@ -402,12 +409,9 @@ pub fn panel_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let hits: Vec<&'static str> = all(app)
         .into_iter()
         .filter(|c| {
-            if c.id.starts_with("browser.") && dormant::recorded_fn(app, "browser", "commands", c.id, "enabled") {
-                return false;
-            }
             offered(app, c)
                 && panels.iter().any(|p| c.id.strip_prefix(*p).is_some_and(|r| r.starts_with('.')))
-                && effective_keybind(c).is_some_and(|k| k.matches_tx(ev, tx))
+                && effective_keybind_matches(c, ev, tx)
         })
         .map(|c| c.id)
         .collect();
@@ -458,7 +462,7 @@ pub fn panel_menu_items(app: &App, i: usize, session: &str) -> Vec<crate::panels
 pub struct MessageMenuItem {
     pub key: &'static str,
     pub title: String,
-    pub icon: Option<&'static rune::Icon>,
+    pub icon: Option<rune::IconSource>,
     pub enabled: bool,
 }
 
@@ -726,6 +730,7 @@ pub fn run_menubar(app: &mut App, key: &str, tx: &mut Tx) -> bool {
     .into_iter()
     .next();
     let Some((plugin_id, f)) = found else { return false };
+    let _ = crate::plugin_host::ensure_plugin_running(app, &plugin_id);
     dormant::note_in_use(app, &plugin_id);
     if let Some(target) = app_half::find(&plugin_id) {
         cx::enter(app, || target.script.spawn_fn(&f, &[], Some(&mut *tx)).ok());

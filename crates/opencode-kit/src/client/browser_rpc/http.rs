@@ -33,21 +33,25 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct AbortInner {
-    aborted: bool,
-    agent: Option<ureq::Agent>,
+enum AbortState {
+    #[default]
+    Armed,
+    Registered(ureq::Agent),
+    Aborted,
 }
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
-struct AbortInner {
-    aborted: bool,
+enum AbortState {
+    #[default]
+    Armed,
+    Aborted,
 }
 
 /// Cancellation handle for one held `attach` or `tunnel.read` HTTP exchange.
 #[derive(Clone, Default)]
 pub struct AbortHandle {
-    inner: Arc<Mutex<AbortInner>>,
+    inner: Arc<Mutex<AbortState>>,
 }
 
 impl AbortHandle {
@@ -56,7 +60,10 @@ impl AbortHandle {
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).aborted
+        matches!(
+            *self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+            AbortState::Aborted
+        )
     }
 
     /// Cancels the in-flight request immediately via `ureq::Agent::shutdown`, interrupting any
@@ -65,8 +72,10 @@ impl AbortHandle {
         #[cfg(not(target_arch = "wasm32"))]
         let agent = {
             let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            g.aborted = true;
-            g.agent.take()
+            match std::mem::replace(&mut *g, AbortState::Aborted) {
+                AbortState::Registered(agent) => Some(agent),
+                AbortState::Armed | AbortState::Aborted => None,
+            }
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(a) = agent {
@@ -74,23 +83,26 @@ impl AbortHandle {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.inner.lock().unwrap_or_else(PoisonError::into_inner).aborted = true;
+            *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = AbortState::Aborted;
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn register_agent(&self, agent: &ureq::Agent) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.aborted {
+        if matches!(*g, AbortState::Aborted) {
             return false;
         }
-        g.agent = Some(agent.clone());
+        *g = AbortState::Registered(agent.clone());
         true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn clear_agent(&self) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).agent = None;
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*g, AbortState::Registered(_)) {
+            *g = AbortState::Armed;
+        }
     }
 }
 
@@ -241,25 +253,9 @@ impl Server {
             .map(|_| ())
     }
 
-    /// Fetches a dispatched browser command (`experimental.browser/command`).
-    pub fn browser_rpc_command(
-        &self,
-        location: &LocationRef,
-        session_id: &str,
-        connection_id: &str,
-        request_id: &str,
-    ) -> Result<Command, RpcCallError> {
-        self.browser_rpc_command_abortable(
-            location,
-            session_id,
-            connection_id,
-            request_id,
-            &AbortHandle::new(),
-        )
-    }
-
-    /// Abortable variant of [`Self::browser_rpc_command`] bounded to 10 MiB (5 MiB base64 files +
-    /// JSON overhead) so cancelled commands immediately stop waiting on HTTP I/O.
+    /// Fetches a dispatched browser command (`experimental.browser/command`), bounded to 10 MiB
+    /// (5 MiB base64 files + JSON overhead) and abortable via `abort` so cancelled commands
+    /// immediately stop waiting on HTTP I/O.
     pub fn browser_rpc_command_abortable(
         &self,
         location: &LocationRef,
@@ -442,29 +438,9 @@ impl Server {
             .ok_or_else(|| RpcCallError::Internal("tunnel.open did not return a tunnel ID".into()))
     }
 
-    /// Writes up to 64 KiB to a server tunnel (`experimental.browser/tunnel.write`).
-    pub fn browser_rpc_tunnel_write(
-        &self,
-        location: &LocationRef,
-        session_id: &str,
-        connection_id: &str,
-        tunnel_id: &str,
-        data: &[u8],
-        end: bool,
-    ) -> Result<(), RpcCallError> {
-        self.browser_rpc_tunnel_write_abortable(
-            location,
-            session_id,
-            connection_id,
-            tunnel_id,
-            data,
-            end,
-            &AbortHandle::new(),
-        )
-    }
-
-    /// Abortable variant of [`Self::browser_rpc_tunnel_write`] so proxy shutdown cancels in-flight
-    /// writes immediately instead of lingering up to 30 s.
+    /// Writes up to 64 KiB to a server tunnel (`experimental.browser/tunnel.write`), abortable
+    /// via `abort` so proxy shutdown cancels in-flight writes immediately instead of lingering up
+    /// to 30 s.
     #[allow(clippy::too_many_arguments)]
     pub fn browser_rpc_tunnel_write_abortable(
         &self,
@@ -617,19 +593,24 @@ impl Server {
         if abort.is_aborted() {
             return Err(RpcCallError::Aborted);
         }
+        let is_loopback = http::loopback(&self.base);
         let mut config_builder = net_trust::agent_config_for(&self.base)
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(0)
             .timeout_connect(Some(CONNECT_TIMEOUT));
+        if !is_loopback {
+            config_builder = config_builder.timeout_resolve(Some(CONNECT_TIMEOUT));
+        }
         if let Some(t) = timeout {
             config_builder = config_builder.timeout_global(Some(t));
         }
-        let agent: ureq::Agent = if http::loopback(&self.base) {
-            config_builder.proxy(None).build().into()
+        let config = if is_loopback {
+            config_builder.proxy(None).build()
         } else {
-            config_builder.build().into()
+            config_builder.build()
         };
+        let agent: ureq::Agent = net_trust::build_agent(config);
         if !abort.register_agent(&agent) {
             agent.shutdown();
             return Err(RpcCallError::Aborted);
@@ -662,6 +643,9 @@ impl Server {
                     WireKind::Dropped(e.to_string()),
                 )));
             }
+            if abort.is_aborted() {
+                return Err(RpcCallError::Aborted);
+            }
             if body.len() as u64 > limit {
                 return Err(RpcCallError::InvalidInput(format!(
                     "Response from {path} exceeded {limit} byte cap."
@@ -688,6 +672,9 @@ impl Server {
         let ans = self
             .exchange("POST", path, Some(payload), timeout.or(Some(SHORT_TIMEOUT)), &[])
             .map_err(RpcCallError::Transport)?;
+        if abort.is_aborted() {
+            return Err(RpcCallError::Aborted);
+        }
         if ans.status < 300 && ans.body.len() as u64 > ok_limit {
             return Err(RpcCallError::InvalidInput(format!(
                 "Response from {path} exceeded {ok_limit} byte cap."

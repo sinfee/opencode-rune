@@ -256,8 +256,6 @@ pub enum PromptDialogState {
 #[derive(Default)]
 pub struct PromptDialogSlot {
     pub state: PromptDialogState,
-    /// Scratch field returned by `TextInput::on_edit` only if a late input event arrives after close.
-    scratch: TextEdit,
 }
 
 impl Drop for PromptDialogSlot {
@@ -530,16 +528,16 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
     let PromptDialogState::Open { active, .. } = &s.kernel.slots.get(&PROMPT_DIALOG).state else {
         return Vec::new();
     };
-    let k = kit(p);
+    let k = &kit(p);
     let card = match active {
         ActivePromptDialog::Confirm { title, body, confirm_label, cancel_label, destructive, .. } => {
             let cancel = button(cancel_label.clone(), ButtonVariant::Ghost)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| dismiss(s, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| dismiss(s, tx))
                 .build(k)
                 .key(CANCEL_BTN_KEY);
             let variant = if *destructive { ButtonVariant::Danger } else { ButtonVariant::Contrast };
             let confirm = button(confirm_label.clone(), variant)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))
                 .build(k)
                 .key("plugin-prompt-confirm")
                 .autofocus();
@@ -548,7 +546,7 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         }
         ActivePromptDialog::Alert { title, body, ok_label, .. } => {
             let ok = button(ok_label.clone(), ButtonVariant::Contrast)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))
                 .build(k)
                 .key("plugin-prompt-ok")
                 .autofocus();
@@ -561,12 +559,9 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
                 .width(None)
                 .placeholder(placeholder.clone())
                 .label(title.clone())
-                .on_edit(|s: &mut App| {
-                    let slot = s.kernel.slots.get_mut(&PROMPT_DIALOG);
-                    match &mut slot.state {
-                        PromptDialogState::Open { active: ActivePromptDialog::Prompt { input, .. }, .. } => input.as_mut(),
-                        _ => &mut slot.scratch,
-                    }
+                .on_edit_opt(|s: &mut App| match &mut s.kernel.slots.get_mut(&PROMPT_DIALOG).state {
+                    PromptDialogState::Open { active: ActivePromptDialog::Prompt { input, .. }, .. } => Some(input.as_mut()),
+                    _ => None,
                 })
                 .on_submit(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx));
             if *secret {
@@ -574,11 +569,11 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
             }
             let field = input_builder.build(k).key(PROMPT_INPUT_KEY).autofocus();
             let cancel = button(cancel_label.clone(), ButtonVariant::Ghost)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| dismiss(s, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| dismiss(s, tx))
                 .build(k)
                 .key(CANCEL_BTN_KEY);
             let confirm = button(confirm_label.clone(), ButtonVariant::Contrast)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))
                 .build(k)
                 .key("plugin-prompt-confirm");
             let field_wrap = col().key("plugin-prompt-field-wrap").w_full().px(16.0).pt(4.0).pb(4.0).child(field);
@@ -619,7 +614,7 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
                     .radius(6.0)
                     .hover(p.hover)
                     .press(p.pressed)
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::ChooseIndex(idx), tx))
+                    .on_press(move |s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::ChooseIndex(idx), tx))
                     .child(text(opt.label.clone()).font(OPTION_LABEL).color(p.text).w_full());
                 if is_selected {
                     item = item.fill(p.row_active);
@@ -632,12 +627,12 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
             let scroll = session_view::scroller::scroller("plugin-prompt-select-scroll")
                 .build::<App>(p, col().w_full().max_h(220.0).px(12.0), list);
             let cancel = button(opencode_i18n::t!("common.cancel").to_owned(), ButtonVariant::Ghost)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| dismiss(s, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| dismiss(s, tx))
                 .build(k)
                 .key(CANCEL_BTN_KEY);
             let confirm = button(opencode_i18n::t!("common.ok").to_owned(), ButtonVariant::Contrast)
                 .disabled(visible.is_empty())
-                .on_press_tx(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))
+                .on_press(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))
                 .build(k)
                 .key("plugin-prompt-confirm");
             let mut content = Vec::new();
@@ -646,12 +641,9 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
                     .width(None)
                     .placeholder(ph.clone())
                     .label(title.clone())
-                    .on_edit(|s: &mut App| {
-                        let slot = s.kernel.slots.get_mut(&PROMPT_DIALOG);
-                        match &mut slot.state {
-                            PromptDialogState::Open { active: ActivePromptDialog::Select { filter: Some(ed), .. }, .. } => ed.as_mut(),
-                            _ => &mut slot.scratch,
-                        }
+                    .on_edit_opt(|s: &mut App| match &mut s.kernel.slots.get_mut(&PROMPT_DIALOG).state {
+                        PromptDialogState::Open { active: ActivePromptDialog::Select { filter: Some(ed), .. }, .. } => Some(ed.as_mut()),
+                        _ => None,
                     })
                     .on_key(|s: &mut App, ev, tx| key(s, ev, tx))
                     .on_submit(|s: &mut App, tx: &mut Tx| step_tx(s, PromptDialogEvent::Accept, tx))

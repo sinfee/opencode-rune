@@ -1,16 +1,20 @@
 //! Shared virtualized code & diff rendering primitives for the Review panel, inline tool-step
 //! diffs, and the Files / `⌘P` viewer.
 //!
-//! Uses `rune_kit::syntax` in 128-line chunks so 50,000-line diffs and source files stay smooth
-//! at 120 Hz, `.truncate_fade()` on clipped paths (never `"…"`), and `Anim::INSTANT` on hovers.
+//! Uses incremental `rune_kit::syntax::{SyntaxSession, SyntaxSessionPool}` in 128-line chunks so
+//! 50,000-line diffs and source files stay smooth at 120 Hz with whole-file multiline state,
+//! `.truncate_fade()` on clipped paths (never `"…"`), and `Anim::INSTANT` on hovers.
+
+#![forbid(unsafe_code)]
 
 pub mod data;
 pub mod diff;
 pub mod file;
 pub mod find_bar;
-pub mod fold;
+pub mod highlight;
 pub mod notes;
 pub mod prepared;
+mod tabs;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -18,18 +22,25 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use rune::{Color, KeyEvent, Keybind, Span, TextStyle, Tx};
-use rune_kit::syntax::{Highlight, Paint, Syntax, SyntaxTheme, highlight};
+use rune_kit::syntax::{Paint, Syntax, SyntaxTheme};
 use opencode_ui::palette::{Pal, kit};
 
-pub use diff::{DiffDocState, DiffFind, DiffViewer, PreparedDiffDoc, default_file_header};
+pub use diff::{DiffDocState, DiffFind, DiffViewer, ExpandMode, PreparedDiffDoc, SharedFileDiffs, default_file_header};
 pub use file::{
     CodeDocState, CodeViewer, Content, ContentEffect, ContentEvent, DocFind, DocFindEvent,
     FileLineSelection,
 };
 pub use find_bar::{FindBar, find_bar, over};
-pub use fold::{ExpandMode, Fold, FoldEffect, FoldEvent, GapFacts, Reveal};
+#[cfg(target_arch = "wasm32")]
+pub use highlight::step_wasm_slice;
+pub use highlight::{
+    HighlightChunk, SYNTAX_POOL_ACTIVE_SWEEP_BYTES, SYNTAX_POOL_MAX_BYTES,
+    SYNTAX_POOL_MAX_SESSIONS, any_pending_docs, register_syntax_waker, sweep_syntax_pool,
+    syntax_pool_overhead_bytes,
+};
 pub use notes::{Handoff, LineNotes, LineRange, diff_range};
 pub use prepared::{BAND_LINES, Prepared, Prior, band_keys, drop_off_ui, ensure_band_keys, fresh_line_ids};
+pub use tabs::{expand_tabs, visual_columns};
 
 /// Desktop's code row: Pierre's line at session-ui's `--diffs-line-height: 24px`
 /// (`session-ui/src/pierre/index.ts:325`), in its 13 px mono (`--font-size-small`, `:324`).
@@ -146,6 +157,126 @@ pub fn scroll_gutter(bar: &rune_kit::ScrollBarStyle, viewport: &str, rows: &str)
     }
 }
 
+/// Viewport and rows geometry tracked via `El::on_layout_tx` for [`DiffViewer`] and [`CodeViewer`].
+///
+/// Replaces raw `memo::layout_with` height/width reads so continuous `El::live_width` /
+/// `El::live_height` pane drags stay `Tx::live_only()` on every pixel except the exact crossing
+/// pixel where vertical scrollbar overflow (`pad_r`) or unwrapped horizontal overflow (`sticky_x`)
+/// flips.
+#[derive(Clone)]
+pub(crate) struct ScrollMetrics {
+    view_w: std::cell::Cell<f32>,
+    view_h: std::cell::Cell<f32>,
+    rows_w: std::cell::Cell<f32>,
+    rows_h: std::cell::Cell<f32>,
+    content_w: std::cell::Cell<f32>,
+    pad_r: std::cell::Cell<f32>,
+    built_v_over: std::cell::Cell<bool>,
+    built_h_over: std::cell::Cell<bool>,
+}
+
+impl Default for ScrollMetrics {
+    fn default() -> Self {
+        Self {
+            view_w: std::cell::Cell::new(0.0),
+            view_h: std::cell::Cell::new(0.0),
+            rows_w: std::cell::Cell::new(0.0),
+            rows_h: std::cell::Cell::new(0.0),
+            content_w: std::cell::Cell::new(0.0),
+            pad_r: std::cell::Cell::new(0.0),
+            built_v_over: std::cell::Cell::new(false),
+            built_h_over: std::cell::Cell::new(true),
+        }
+    }
+}
+
+impl ScrollMetrics {
+    #[inline]
+    pub(crate) fn needs_seed(&self) -> bool {
+        self.view_h.get() <= 0.0
+    }
+
+    /// One-shot layout read while `view_h <= 0.0` (before `on_layout_tx` has measured the mounted
+    /// scroll container, or after a fresh state attaches to an already-mounted key). Registers
+    /// zero `memo::layout_with` reads once `view_h > 0.0`.
+    #[inline]
+    pub(crate) fn seed_from_layout(&self, viewport: &str, rows: &str) {
+        if self.view_h.get() > 0.0 {
+            return;
+        }
+        if let Some([_, _, vw, vh]) = rune::memo::layout_with(viewport, |r| r)
+            && vh.is_finite()
+            && vh > 0.0
+        {
+            let vw = if vw.is_finite() && vw > 0.0 { vw } else { 0.0 };
+            self.view_w.set(vw);
+            self.view_h.set(vh);
+        }
+        if let Some([_, _, rw, rh]) = rune::memo::layout_with(rows, |r| r) {
+            if rw.is_finite() && rw > 0.0 {
+                self.rows_w.set(rw);
+            }
+            if rh.is_finite() && rh > 0.0 {
+                self.rows_h.set(rh);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn v_overflows(&self) -> bool {
+        let vh = self.view_h.get();
+        vh > 0.0 && self.rows_h.get() > vh + 0.5
+    }
+
+    #[inline]
+    pub(crate) fn h_overflows(&self, content_w: f32, pad_r: f32) -> bool {
+        let vw = self.view_w.get();
+        vw <= 0.0 || content_w > (vw - pad_r).max(0.0) - 0.5 || self.rows_w.get() > vw + 0.5
+    }
+
+    #[inline]
+    pub(crate) fn begin_build(&self, content_w: f32, pad_r: f32, v_over: bool, h_over: bool) {
+        self.content_w.set(content_w);
+        self.pad_r.set(pad_r);
+        self.built_v_over.set(v_over);
+        self.built_h_over.set(h_over);
+    }
+
+    /// Updates viewport rect from `scroll`'s `on_layout_tx`; returns `true` only when vertical
+    /// overflow or (when `track_h`) horizontal overflow differs from the last built view.
+    #[inline]
+    pub(crate) fn on_view_layout(&self, w: f32, h: f32, track_h: bool) -> bool {
+        let w = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+        let h = if h.is_finite() && h > 0.0 { h } else { 0.0 };
+        let prev_vw = self.view_w.get();
+        self.view_w.set(w);
+        self.view_h.set(h);
+        // Parent `scroll` reports `on_layout_tx` before child `rows` in pre-order traversal. When
+        // shrinking a fitted `w_full()` list, clamp stale `rows_w` to `w.max(content_w)` until
+        // `rows`'s own `on_layout_tx` fires in the same frame so shrinking never false-flips.
+        let cw = self.content_w.get();
+        if w > 0.0 && w < prev_vw && self.rows_w.get() <= prev_vw + 0.5 {
+            self.rows_w.set(w.max(cw));
+        }
+        let v_flip = self.v_overflows() != self.built_v_over.get();
+        let h_flip = track_h && self.h_overflows(cw, self.pad_r.get()) != self.built_h_over.get();
+        v_flip || h_flip
+    }
+
+    /// Updates rows rect from `rows`'s `on_layout_tx`; returns `true` only when vertical overflow
+    /// or (when `track_h`) horizontal overflow differs from the last built view.
+    #[inline]
+    pub(crate) fn on_rows_layout(&self, w: f32, h: f32, track_h: bool) -> bool {
+        let w = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+        let h = if h.is_finite() && h > 0.0 { h } else { 0.0 };
+        self.rows_w.set(w);
+        self.rows_h.set(h);
+        let v_flip = self.v_overflows() != self.built_v_over.get();
+        let h_flip = track_h && self.h_overflows(self.content_w.get(), self.pad_r.get()) != self.built_h_over.get();
+        v_flip || h_flip
+    }
+}
+
 /// The bar [`scroll_gutter`] leaves room for, drawn over the viewport's end edge.
 pub fn scroll_bar(p: &Pal) -> rune_kit::ScrollBarStyle {
     rune_kit::ScrollBarStyle::native(p.border_muted, p.q.border_strong).inside()
@@ -205,7 +336,7 @@ fn tint(base: Color, hue: Color, t: f32) -> Color {
 
 impl CodeLook {
     pub fn new(p: &Pal) -> Self {
-        let k = kit(p);
+        let k = &kit(p);
         // Desktop draws code on `background-stronger` (session-ui's `--diffs-bg`, `index.ts:33`).
         let bg = p.code_bg;
         let dark = p.dark;
@@ -296,7 +427,9 @@ pub fn lang_for_path(path: &str) -> Option<&'static str> {
 pub struct SourceLines {
     // Shared, not copied, with the worker that folds them for Find (`file::state::Slab`).
     text: std::sync::Arc<String>,
-    lines: std::sync::Arc<[(u32, u32)]>,
+    /// Byte start offset of each 1-based line inside `text`; line ends are derived from the next
+    /// start (or `text.len()`) with trailing `\n` / `\r\n` stripped on lookup (`4 B/line`).
+    starts: std::sync::Arc<[u32]>,
     columns: u32,
 }
 
@@ -307,34 +440,38 @@ impl SourceLines {
 
     /// `new` for text read on a worker, kept rather than copied.
     pub fn from_string(mut src: String) -> Self {
+        debug_assert!(src.len() <= u32::MAX as usize, "SourceLines text exceeds u32 byte index");
         shrink_string_slack(&mut src, 1024);
-        let mut lines = Vec::new();
+        let mut starts = Vec::new();
         let mut max_cols = 0u32;
         let mut start = 0usize;
         for (i, _) in src.match_indices('\n') {
+            let Ok(start_u32) = u32::try_from(start) else { break };
             let end = if src[..i].ends_with('\r') { i - 1 } else { i };
             max_cols = max_cols.max(visual_columns(&src[start..end]));
-            lines.push((start as u32, end as u32));
+            starts.push(start_u32);
             start = i + 1;
         }
-        if start < src.len() {
+        if start < src.len()
+            && let Ok(start_u32) = u32::try_from(start)
+        {
             let end = if src.ends_with('\r') { src.len() - 1 } else { src.len() };
             max_cols = max_cols.max(visual_columns(&src[start..end]));
-            lines.push((start as u32, end as u32));
+            starts.push(start_u32);
         }
         Self {
             text: std::sync::Arc::new(src),
-            lines: lines.into(),
+            starts: starts.into(),
             columns: max_cols,
         }
     }
 
     pub fn len(&self) -> u32 {
-        self.lines.len() as u32
+        self.starts.len() as u32
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.starts.is_empty()
     }
 
     pub fn columns(&self) -> u32 {
@@ -345,162 +482,25 @@ impl SourceLines {
         &self.text
     }
 
+    /// Approximate heap bytes owned by the source text and packed `u32` line-start index.
+    pub fn estimated_bytes(&self) -> usize {
+        self.text
+            .len()
+            .saturating_add(self.starts.len().saturating_mul(std::mem::size_of::<u32>()))
+    }
+
+    pub(crate) fn text_arc(&self) -> std::sync::Arc<String> {
+        std::sync::Arc::clone(&self.text)
+    }
+
     /// 1-based line slice without its trailing newline.
     pub fn line(&self, n: u32) -> Option<&str> {
-        let &(a, b) = self.lines.get((n as usize).checked_sub(1)?)?;
-        Some(&self.text[a as usize..b as usize])
-    }
-}
-
-pub fn visual_columns(line: &str) -> u32 {
-    let mut col = 0u32;
-    for ch in line.chars() {
-        if ch == '\t' {
-            col += TAB - (col % TAB);
-        } else {
-            col += 1;
-        }
-    }
-    col
-}
-
-/// Cached 128-line highlight chunk for either a `SourceLines` or a slice of lines.
-pub struct HighlightChunk {
-    starts: Box<[u32]>,
-    hl: Box<[Highlight]>,
-    line_hashes: Box<[u64]>,
-}
-
-/// Bytes of the lines before a chunk that its highlighting reads, so a comment or string opened
-/// above it keeps its colour, as Desktop colours a whole file at once. Within `rune_kit::syntax`'s
-/// 128 KiB, so every chunk of a file up to that size is coloured exactly as the whole file is.
-const CONTEXT_BYTES: usize = 120 * 1024;
-
-fn hash_paint(paint: Paint, h: &mut impl Hasher) {
-    match paint {
-        Paint::Kind(k) => {
-            0u8.hash(h);
-            k.hash(h);
-        }
-        Paint::Color(c) => {
-            1u8.hash(h);
-            [c.r, c.g, c.b, c.a].map(f32::to_bits).hash(h);
-        }
-    }
-}
-
-impl HighlightChunk {
-    /// Lines `first..=last` of a text whose 1-based lines `line` gives, coloured after up to
-    /// [`CONTEXT_BYTES`] of the lines before them. Consecutive chunks extend one source, which
-    /// `rune_kit::syntax` lexes incrementally.
-    pub fn lines<'a>(lang: Option<&str>, first: u32, last: u32, line: impl Fn(u32) -> &'a str) -> std::sync::Arc<Self> {
-        Self::build_with(first, last, line, |buf, base| {
-            highlight(lang, buf)
-                .iter()
-                .filter(|(r, _)| r.end > base)
-                .map(|(r, p)| (r.start.max(base) - base..r.end - base, *p))
-                .collect()
-        })
-    }
-
-    /// [`Self::lines`] for a background read worker, using `builtin` directly so short-lived
-    /// pool threads do not hold cached 128 KiB sources in thread-local storage.
-    pub fn lines_worker<'a>(lang: Option<&str>, first: u32, last: u32, line: impl Fn(u32) -> &'a str) -> std::sync::Arc<Self> {
-        Self::build_with(first, last, line, |buf, base| {
-            rune_kit::syntax::builtin(lang, buf)
-                .into_iter()
-                .filter(|(r, _)| r.end > base)
-                .map(|(r, p)| (r.start.max(base) - base..r.end - base, p))
-                .collect()
-        })
-    }
-
-    fn build_with<'a>(
-        first: u32,
-        last: u32,
-        line: impl Fn(u32) -> &'a str,
-        lex: impl FnOnce(&str, usize) -> Vec<Highlight>,
-    ) -> std::sync::Arc<Self> {
-        let mut from = first;
-        let mut context = 0;
-        while from > 1 && context + line(from - 1).len() < CONTEXT_BYTES {
-            from -= 1;
-            context += line(from).len() + 1;
-        }
-        let mut buf = String::with_capacity(context);
-        for m in from..first {
-            buf.push_str(line(m));
-            buf.push('\n');
-        }
-        let base = buf.len();
-        let cap = (last.saturating_sub(first) as usize).saturating_add(2);
-        let mut starts = Vec::with_capacity(cap);
-        for m in first..=last {
-            starts.push((buf.len() - base) as u32);
-            buf.push_str(line(m));
-            buf.push('\n');
-        }
-        starts.push((buf.len() - base) as u32);
-        let hl: Box<[Highlight]> = lex(&buf, base).into_boxed_slice();
-        let line_count = starts.len().saturating_sub(1);
-        let mut line_hashes = Vec::with_capacity(line_count);
-        let mut idx = 0usize;
-        for offset in 0..line_count {
-            let a = starts[offset] as usize;
-            let b = starts[offset + 1].saturating_sub(1) as usize;
-            let mut h = DefaultHasher::new();
-            if a < b {
-                while idx < hl.len() && hl[idx].0.end <= a {
-                    idx += 1;
-                }
-                for (r, paint) in &hl[idx..] {
-                    if r.start >= b {
-                        break;
-                    }
-                    let s = r.start.max(a) - a;
-                    let e = r.end.min(b) - a;
-                    if s < e {
-                        (s, e).hash(&mut h);
-                        hash_paint(*paint, &mut h);
-                    }
-                }
-            }
-            line_hashes.push(h.finish());
-        }
-        std::sync::Arc::new(Self {
-            starts: starts.into_boxed_slice(),
-            hl,
-            line_hashes: line_hashes.into_boxed_slice(),
-        })
-    }
-
-    pub fn line_hash(&self, offset: usize) -> u64 {
-        self.line_hashes.get(offset).copied().unwrap_or(0)
-    }
-
-    /// Token highlights within `offset` (`0..CHUNK_LINES`), shifted to line-local byte offsets.
-    pub fn line_highlights(&self, offset: usize) -> Vec<Highlight> {
-        let Some(&a) = self.starts.get(offset) else {
-            return Vec::new();
-        };
-        let b = self.starts.get(offset + 1).copied().unwrap_or(a).saturating_sub(1);
-        if a >= b {
-            return Vec::new();
-        }
-        let (a, b) = (a as usize, b as usize);
-        let start_idx = self.hl.partition_point(|(r, _)| r.end <= a);
-        let mut out = Vec::new();
-        for (r, paint) in &self.hl[start_idx..] {
-            if r.start >= b {
-                break;
-            }
-            let s = r.start.max(a) - a;
-            let e = r.end.min(b) - a;
-            if s < e {
-                out.push((s..e, *paint));
-            }
-        }
-        out
+        let idx = (n as usize).checked_sub(1)?;
+        let a = *self.starts.get(idx)? as usize;
+        let b = self.starts.get(idx + 1).map_or(self.text.len(), |&next| next as usize);
+        let raw = &self.text[a..b];
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        Some(raw.strip_suffix('\r').unwrap_or(raw))
     }
 }
 
@@ -513,6 +513,10 @@ pub type ChunkMap<K> = HashMap<K, std::sync::Arc<HighlightChunk>>;
 pub struct RowHeights(std::cell::RefCell<HashMap<String, f32>>);
 
 impl RowHeights {
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
     pub fn get(&self, key: &str) -> Option<f32> {
         self.0.borrow().get(key).copied()
     }
@@ -607,42 +611,4 @@ pub fn layer_spans(
         }
     }
     out
-}
-
-/// Expands `\t` to the next [`TAB`] stop and shifts `spans` accordingly.
-pub fn expand_tabs(line: &str, spans: Vec<Span>) -> (String, Vec<Span>) {
-    if !line.contains('\t') {
-        return (line.to_owned(), spans);
-    }
-    let mut out = String::with_capacity(line.len() + 8);
-    let mut map = vec![0usize; line.len() + 1];
-    let mut col = 0usize;
-    let tab = TAB as usize;
-    for (byte_i, ch) in line.char_indices() {
-        map[byte_i] = out.len();
-        if ch == '\t' {
-            let n = tab - (col % tab);
-            for _ in 0..n {
-                out.push(' ');
-            }
-            col += n;
-        } else {
-            out.push(ch);
-            col += 1;
-        }
-    }
-    map[line.len()] = out.len();
-    let shifted = spans
-        .into_iter()
-        .filter_map(|mut sp| {
-            let s = *map.get(sp.start as usize)?;
-            let e = *map.get(sp.end as usize)?;
-            (s < e).then(|| {
-                sp.start = s as u32;
-                sp.end = e as u32;
-                sp
-            })
-        })
-        .collect();
-    (out, shifted)
 }

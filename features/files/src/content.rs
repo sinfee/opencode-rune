@@ -91,29 +91,51 @@ pub(crate) fn step(state: Option<Read>, event: ReadEvent, next: u64) -> (Option<
 /// A read's answer, made ready on its worker.
 pub(crate) enum Body {
     Text(Prepared),
-    /// An SVG: its source, and its bytes for the picture.
-    Svg(Prepared, Vec<u8>),
+    /// An SVG: its source, byte length, and optional pre-queued decode handle (omitted when
+    /// opened in forced source mode so huge SVGs never rasterize eagerly).
+    Svg { text: Prepared, len: usize, image: Option<rune::Image> },
     Html(Prepared, Arc<html::Page>),
     Table(Prepared, Arc<delimited::Table>),
     Binary(usize),
-    Image(Vec<u8>),
+    /// A raster picture whose `Vec<u8> -> Arc<[u8]>` conversion, BLAKE3 hash, and decoder queue
+    /// admission already ran off the UI thread (dropping this handle cancels any queued decode).
+    Image { len: usize, image: Option<rune::Image> },
+    /// A PDF document's size and bounded bytes (`None` when larger than `pdf::MAX_PDF_BYTES`).
+    Pdf { len: usize, data: Option<Arc<[u8]>> },
     Missing,
     Failed(opencode_kit::wire_error::WireError),
 }
 
 impl Body {
     /// Everything proportional to the file's size happens here, off the UI thread.
-    fn prepare(path: &str, payload: FilePayload, find: Option<String>, prior: Prior) -> Body {
+    fn prepare(
+        path: &str,
+        payload: FilePayload,
+        find: Option<String>,
+        prior: Prior,
+        image_cache: Option<Arc<rune::ImageCache>>,
+    ) -> Body {
         match payload {
             FilePayload::Text(text) if super::image::is_svg(path) => {
-                let bytes = text.as_bytes().to_vec();
-                Body::Svg(Prepared::new(text, find, prior), bytes)
+                let len = text.len();
+                let image = image_cache.map(|c| c.load(Arc::<[u8]>::from(text.as_bytes())));
+                Body::Svg { text: Prepared::new(text, find, prior), len, image }
             }
             FilePayload::Text(text) => Body::Text(Prepared::new(text, find, prior)),
             FilePayload::Html { source, document } => Body::Html(Prepared::new(source, find, prior), document),
             FilePayload::Table { source, document } => Body::Table(Prepared::new(source, find, prior), document),
             FilePayload::Binary(size) => Body::Binary(size),
-            FilePayload::Image(bytes) => Body::Image(bytes),
+            FilePayload::Image(bytes) => {
+                let len = bytes.len();
+                let image = image_cache.map(|c| c.load(bytes));
+                Body::Image { len, image }
+            }
+            FilePayload::Pdf(bytes) => {
+                let len = bytes.len();
+                let data = (len <= super::pdf::MAX_PDF_BYTES).then(|| Arc::<[u8]>::from(bytes));
+                Body::Pdf { len, data }
+            }
+            FilePayload::PdfTooLarge(len) => Body::Pdf { len, data: None },
             FilePayload::Missing => Body::Missing,
             FilePayload::Failed(e) => Body::Failed(e),
         }
@@ -212,6 +234,11 @@ impl Reads {
         matches!(self.states.get(&(sid.to_owned(), path.to_owned())), Some(Read::Reading { .. }))
     }
 
+    /// True when any file read is currently in flight on a background worker.
+    pub fn has_active(&self) -> bool {
+        self.states.values().any(|r| matches!(r, Read::Reading { .. }))
+    }
+
     pub fn stale(&self, sid: &str, path: &str) -> bool {
         self.states.get(&(sid.to_owned(), path.to_owned())) == Some(&Read::Stale)
     }
@@ -238,15 +265,29 @@ impl Reads {
         attempt: u64,
         find: Option<String>,
         prior: Prior,
+        image_cache: Option<Arc<rune::ImageCache>>,
+        local_pdf: Option<String>,
     ) {
         let key = (sid.to_owned(), path.to_owned());
         let (server, directory, sid, path) = (server.clone(), directory.to_owned(), sid.to_owned(), path.to_owned());
         let (sender, waker) = (self.sender.clone(), self.waker.clone());
         let spawned = rune::task::spawn("file-read", move || {
             let started = Instant::now();
-            let payload = fetch_live_file_payload(&server, &directory, &path);
+            let payload = {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(local_path) = local_pdf {
+                    super::pdf::read_verified_local(&local_path)
+                } else {
+                    fetch_live_file_payload(&server, &directory, &path)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = local_pdf;
+                    fetch_live_file_payload(&server, &directory, &path)
+                }
+            };
             let fetched = Instant::now();
-            let body = Body::prepare(&path, payload, find, prior);
+            let body = Body::prepare(&path, payload, find, prior, image_cache);
             let times = [started, fetched, Instant::now()];
             if sender.send(Landed { sid, path, attempt, body, times }).is_ok()
                 && let Some(w) = waker

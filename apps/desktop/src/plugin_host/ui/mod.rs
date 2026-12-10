@@ -8,6 +8,7 @@ pub(crate) mod inspector;
 pub(crate) mod nodes;
 #[cfg(feature = "office")]
 mod office_nodes;
+mod overlays;
 pub(crate) mod panel_cache;
 pub mod panels;
 pub(crate) mod prompt_dialog;
@@ -18,4 +19,4 @@ pub mod surfaces;
 pub mod titlebar_pill;
 pub(crate) mod tooltip;
 pub(crate) mod view;
-pub(crate) mod virtual_list;
+pub(crate) mod window_slots;

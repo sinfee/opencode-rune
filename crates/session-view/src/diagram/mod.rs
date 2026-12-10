@@ -111,16 +111,54 @@ impl Diagrams {
         self.open.is_some()
     }
 
+    /// The id of the diagram currently open full size (reads through `Tracked<Diagrams>`).
+    pub fn open_id(&self) -> Option<u64> {
+        self.open.as_ref().map(|o| o.id)
+    }
+
     /// The open diagram's id, when reply `body` has it: a row memo's version, so its card
     /// hides and comes back.
     pub fn hidden_in(&self, body: &str) -> Option<u64> {
         self.open.as_ref().filter(|o| body.contains(&*o.seen.source)).map(|o| o.id)
     }
 
+    /// Whether `seen` holds at least one non-open diagram snapshot that [`Self::rest`] would drop.
+    pub fn has_restable(&self) -> bool {
+        let open_kept = self.open.as_ref().is_some_and(|o| self.seen.contains_key(&o.id));
+        self.seen.len() > usize::from(open_kept)
+    }
+
     /// Releases cached diagram snapshots; visible cards re-register on the next view pass.
     pub fn rest(&mut self) {
         let open_id = self.open.as_ref().map(|o| o.id);
         self.seen.retain(|id, _| open_id == Some(*id));
+        if self.seen.capacity() > self.seen.len().saturating_mul(2).max(8) {
+            self.seen.shrink_to_fit();
+        }
+    }
+
+    /// Approximate heap bytes retained by cached diagram snapshots (`seen`) and any open lightbox.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut seen_rc: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut total = self
+            .seen
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<Seen>() + 1);
+        let mut add_seen = |s: &Seen| {
+            if seen_rc.insert(Rc::as_ptr(&s.source).cast::<()>() as usize) {
+                total = total.saturating_add(s.source.len());
+            }
+            if seen_rc.insert(Rc::as_ptr(&s.style) as usize) {
+                total = total.saturating_add(std::mem::size_of::<MarkdownStyle>());
+            }
+        };
+        for s in self.seen.values() {
+            add_seen(s);
+        }
+        if let Some(open) = &self.open {
+            add_seen(&open.seen);
+        }
+        total
     }
 }
 
@@ -226,7 +264,7 @@ pub fn frame<S: TimelineHost>(p: &Pal, card: El, d: &DiagramFrame<'_>, style: &R
             }
             tx.live_only();
         })
-        .on_double_press_tx(move |s: &mut S, tx| {
+        .on_double_press(move |s: &mut S, tx: &mut Tx| {
             open(s, id, tx);
         })
         .child(button::<S>(p, id).pin(None, Some(8.0), Some(8.0), None))
@@ -247,7 +285,7 @@ fn button<S: TimelineHost>(p: &Pal, id: u64) -> El {
             .role("button")
             .label_static(opencode_i18n::t!("rune.diagram.openFullSize"))
             .help(opencode_i18n::t!("rune.diagram.openFullSize"))
-            .on_press_tx(move |s: &mut S, tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 open(s, id, tx);
             })
             .child(icon(&EXPAND_ICON, 13.0).color(p.icon_muted)),

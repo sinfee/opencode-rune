@@ -105,33 +105,39 @@ pub fn carry_out_bounded(app: &mut App, tx: &mut Tx, limit: Option<usize>) {
 fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx) {
     match request {
         Request::OpenPanel { panel, session, instance, pane, background, mode, instant } => {
-            if instant {
-                tx.instant();
-            }
             let Some(sid) = session.or_else(|| app.active_session_id().map(str::to_owned)) else { return };
             let Some(key) = validated_panel_key(app, plugin, &panel, instance.as_deref()) else { return };
             let target_pane = pane.map(resolved_session_pane);
-            let open_it = |app: &mut App| match mode.unwrap_or_default() {
-                opencode_plugin_spec::OpenPanelMode::Select => {
-                    crate::panels::show_side_tab(app, &sid, &key, target_pane);
-                }
-                mode if background => {
-                    append_panel_in_background(app, &sid, &key, target_pane, mode == opencode_plugin_spec::OpenPanelMode::Preview);
-                }
-                opencode_plugin_spec::OpenPanelMode::Preview => {
-                    crate::panels::open_side_tab_for_session(app, &sid, &key, target_pane, true, false);
-                }
-                opencode_plugin_spec::OpenPanelMode::Append => {
-                    crate::panels::show_side_tab(app, &sid, &key, target_pane);
-                }
-                opencode_plugin_spec::OpenPanelMode::Open => {
-                    crate::panels::open_side_tab_for_session(app, &sid, &key, target_pane, false, false);
+            let run_open = |app: &mut App| {
+                let open_it = |app: &mut App| match mode.unwrap_or_default() {
+                    opencode_plugin_spec::OpenPanelMode::Select => {
+                        crate::panels::show_side_tab(app, &sid, &key, target_pane);
+                    }
+                    mode if background => {
+                        append_panel_in_background(app, &sid, &key, target_pane, mode == opencode_plugin_spec::OpenPanelMode::Preview);
+                    }
+                    opencode_plugin_spec::OpenPanelMode::Preview => {
+                        crate::panels::open_side_tab_for_session(app, &sid, &key, target_pane, true, false);
+                    }
+                    opencode_plugin_spec::OpenPanelMode::Append => {
+                        crate::panels::show_side_tab(app, &sid, &key, target_pane);
+                    }
+                    opencode_plugin_spec::OpenPanelMode::Open => {
+                        crate::panels::open_side_tab_for_session(app, &sid, &key, target_pane, false, false);
+                    }
+                };
+                if background {
+                    crate::panels::keeping_keyboard(app, open_it);
+                } else {
+                    open_it(app);
                 }
             };
-            if background {
-                crate::panels::keeping_keyboard(app, open_it);
+            if instant {
+                run_open(app);
+                crate::panels::state::flight::cancel(app);
+                tx.instant();
             } else {
-                open_it(app);
+                app.show_pane_tab(tx, run_open);
             }
             if key == "review:changes" {
                 crate::plugin_host::native::diff::open_review(app, &sid);
@@ -140,9 +146,6 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             }
         }
         Request::TogglePanel { panel, session, instance, pane, instant } => {
-            if instant {
-                tx.instant();
-            }
             let Some(active) = app.active_session_id().map(str::to_owned) else { return };
             let session = session.unwrap_or(active);
             let Some(key) = validated_panel_key(app, plugin, &panel, instance.as_deref()) else { return };
@@ -158,8 +161,21 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
                 });
             if app.tab_state(&session, &key) == 3 && !covered_by_new_tab {
                 app.close_side_tab(&key, tx);
+                if instant {
+                    crate::panels::state::flight::cancel(app);
+                    tx.instant();
+                }
             } else {
-                crate::panels::open_side_tab_for_session(app, &session, &key, pane.map(resolved_session_pane), false, false);
+                let target_pane = pane.map(resolved_session_pane);
+                if instant {
+                    crate::panels::open_side_tab_for_session(app, &session, &key, target_pane, false, false);
+                    crate::panels::state::flight::cancel(app);
+                    tx.instant();
+                } else {
+                    app.show_pane_tab(tx, |app| {
+                        crate::panels::open_side_tab_for_session(app, &session, &key, target_pane, false, false);
+                    });
+                }
                 if key == "review:changes" {
                     crate::plugin_host::native::diff::open_review(app, &session);
                 }
@@ -180,7 +196,7 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
         }
         Request::PerfControl(control) => {
             if app.plugins.is_builtin_plugin(plugin) {
-                crate::shell::perf::apply_control(app, control);
+                crate::shell::perf::apply_control(app, control, tx);
             }
         }
         Request::ClosePanel { panel, instance } => {
@@ -213,6 +229,10 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
                 }
             } else {
                 crate::panels::hide_side_tab(app, &key, tx);
+                if instant {
+                    crate::panels::state::flight::cancel(app);
+                    tx.instant();
+                }
             }
         }
         Request::ResizeSide(width) => {
@@ -241,6 +261,9 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             let back = trigger.or_else(|| tx.focused().map(str::to_owned));
             tx.focus(format!("plugin-popover-{plugin}.{id}"), tx.focus_visible());
             app.plugins.overlay = Overlay::Popover { plugin: plugin.clone(), id, anchor, side, align, gap, data, flyout: Box::default(), back };
+            if let Some(pill_key) = crate::plugin_host::ui::titlebar_pill::overlay_owner(&app.plugins) {
+                app.plugins.titlebar_popovers.insert(pill_key);
+            }
             crate::popover::motion::opening(&app.diag.knobs, tx);
         }
         Request::ClosePopover => close_popover(app, tx),
@@ -320,9 +343,23 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
         Request::OpenSettings(page) => {
             tx.instant();
             app.open_settings();
-            match page.as_deref() {
-                Some("servers") => app.open_settings_page(crate::settings::pages::Page::Servers, tx),
-                Some(page) if !page.is_empty() => app.open_settings_page(crate::settings::pages::Page::Plugin(format!("{plugin}.{page}")), tx),
+            match page.as_deref().map(|s| s.split_once('#').unwrap_or((s, ""))) {
+                Some((page, target)) if !page.is_empty() => {
+                    let page = if page == "servers" {
+                        crate::settings::pages::Page::Servers
+                    } else {
+                        crate::settings::pages::Page::Plugin(format!("{plugin}.{page}"))
+                    };
+                    if !target.is_empty()
+                        && let Some(entry) = crate::settings::search::index(app)
+                            .into_iter()
+                            .find(|e| e.page == page && e.target.as_deref() == Some(target))
+                    {
+                        crate::settings::search::reveal(app, &entry, tx);
+                    } else {
+                        app.open_settings_page(page, tx);
+                    }
+                }
                 _ => {}
             }
         }
@@ -526,10 +563,12 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
         Request::ServersChanged => crate::plugin_host::servers_changed(app, tx),
         Request::SetModelBadges { vm, badges } => {
             app.plugins.set_model_badges(plugin, vm, badges);
+            crate::plugin_host::dormant::note_badge_scope(app, plugin);
             tx.instant();
         }
         Request::SetGoUsage { vm, go } => {
             app.plugins.set_go_usage(plugin, vm, go);
+            crate::plugin_host::dormant::note_badge_scope(app, plugin);
             tx.instant();
         }
         Request::OpenTab { server, session_id, draft_id, directory, focus } => {

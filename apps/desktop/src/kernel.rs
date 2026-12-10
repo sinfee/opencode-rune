@@ -103,6 +103,7 @@ pub fn build() -> Kernel<App> {
     b.add_overlay_key_bands(crate::overlays::key_band::ALL);
     b.add_escape_bands(crate::overlays::escape_band::ALL);
     register_core_systems(&mut b);
+    b.with_feature(&crate::diag_viewer::CaptureViewerFeature);
     b.with_feature(&crate::surfaces::automations::AutomationsFeature);
     b.with_feature(&crate::surfaces::egg::EggFeature);
     #[cfg(feature = "office")]
@@ -121,12 +122,14 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::files::FilesFeature);
     b.with_feature(&crate::find::FindFeature);
     b.with_feature(&crate::free_limit::FreeLimitFeature);
+    b.with_feature(&crate::go_limit::GoLimitFeature);
     b.with_feature(&crate::location_missing::LocationMissingFeature);
     b.with_feature(&crate::message_nav::HistoryFeature);
     b.with_feature(&crate::queue::InboxFeature);
     b.with_feature(&crate::mcp::McpFeature);
     b.with_feature(&crate::mentions::MentionsFeature);
     b.with_feature(&crate::narrow::NarrowFeature);
+    b.with_feature(&crate::view::tab_preview::TabPreviewFeature);
     #[cfg(not(target_arch = "wasm32"))]
     b.with_feature(&crate::notifications::NotificationsFeature);
     #[cfg(not(target_arch = "wasm32"))]
@@ -147,6 +150,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::tabs::groups::TabGroupsFeature);
     b.with_feature(&crate::tabs::navigation::NavigationFeature);
     b.with_feature(&crate::tabs::sections::SidebarSectionsFeature);
+    b.with_feature(&crate::view::sidebar::selection::SidebarSelectionFeature);
     b.with_feature(&crate::tabs::snooze::SnoozeFeature);
     b.with_feature(&crate::tabs::strip_motion::StripMotionFeature);
     b.with_feature(&crate::shell::navigation::NewNavigationFeature);
@@ -154,7 +158,7 @@ pub fn build() -> Kernel<App> {
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.pickers")
             .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 session_view::pickers::view::layer(s, p)
             })
             .above("narrow.sheet"),
@@ -162,7 +166,7 @@ pub fn build() -> Kernel<App> {
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.diagram")
             .with_render(crate::overlays::layer::MEDIA_LIGHTBOX, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 crate::diagram::view(s, p, cx)
             })
             .above("overlay.attachments.viewer")
@@ -172,23 +176,16 @@ pub fn build() -> Kernel<App> {
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.tool_details")
             .with_render(crate::overlays::layer::MEDIA_LIGHTBOX, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 session_view::tools::details_overlay(s, p, cx)
             })
             .above("overlay.diagram")
             .with_key(session_view::tools::details_key),
     );
     b.register_overlay(
-        OverlayRegistration::<App>::new("overlay.tab_preview")
-            .with_render(crate::overlays::layer::CHROME_POPUP, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
-                crate::view::tab_preview::view(s, p).into_iter().collect()
-            }),
-    );
-    b.register_overlay(
         OverlayRegistration::<App>::new("overlay.popup")
             .with_render(crate::overlays::layer::CHROME_POPUP, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 crate::popup::view(s, p)
             })
             .above("overlay.tab_preview")
@@ -199,7 +196,7 @@ pub fn build() -> Kernel<App> {
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.status_toast")
             .with_render(crate::overlays::layer::TOAST, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 crate::status_toast::view(s, p).into_iter().collect()
             }),
     );
@@ -207,7 +204,7 @@ pub fn build() -> Kernel<App> {
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.key_sequence")
             .with_render(crate::overlays::layer::TOAST, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 crate::key_sequence::view(s, p).into_iter().collect()
             })
             .above("overlay.status_toast"),
@@ -215,7 +212,7 @@ pub fn build() -> Kernel<App> {
     b.register_overlay(
         OverlayRegistration::<App>::new(crate::view::move_recovery::OVERLAY_ID)
             .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 crate::view::move_recovery::view(s, p, cx)
             })
             .with_key(crate::view::move_recovery::key)
@@ -227,7 +224,7 @@ pub fn build() -> Kernel<App> {
     b.register_overlay(
         OverlayRegistration::<App>::new(crate::servers::dialog::OVERLAY_ID)
             .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 crate::servers::dialog::view(s, p, cx)
             })
             .above("plugin.dialog")
@@ -282,12 +279,15 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::open_story::OPEN_DEMO)
         .register_slot(&crate::session_catalog::CATALOG)
         .register_slot(&crate::session::meta::flags::FLAGS)
+        .register_slot(&crate::session::composer::secrets::COMPOSER_SECRETS)
+        .register_slot(&crate::shell::view::sidebar::SIDEBAR_LIVE)
         .register_slot(&crate::shell::view::sidebar::recent::HOVERED_HEADER)
         .register_slot(&crate::events::TAIL_CHANGE)
         .register_slot(&crate::events::STREAM_GAPS)
         .register_slot(&crate::speech::SPEECH)
         .register_slot(&crate::crash_notice::CRASH_NOTICE)
         .register_slot(&crate::deep_links::LOOKUPS)
+        .register_slot(&crate::diag_capture::DIAG_CAPTURE)
         .register_slot(&crate::export_logs::EXPORT_LOGS)
         .register_slot(&crate::key_sequence::SEQUENCE)
         .register_slot(&crate::servers::dialog::DIALOG)
@@ -299,7 +299,11 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::plugin_host::aux_windows::AUX_HOST)
         .register_slot(&crate::popup::FALLBACK_SEQ)
         .register_slot(&crate::tick::NOW_MINUTE)
-        .register_slot(&crate::tick::NOW_SECOND);
+        .register_slot(&crate::tick::NOW_SECOND)
+        .register_slot(&crate::session::pages::HOVER_PREFETCH)
+        .register_slot(&crate::view::home::list::HOME_HOVER)
+        .register_slot(&crate::plugin_host::WINDOW_SLOT_REGIONS)
+        .register_slot(&crate::knobs::SAVED_KNOBS);
     #[cfg(feature = "stories")]
     b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();
@@ -321,13 +325,15 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::view::sidebar::recent_view::RECENT_VIEW);
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
     b.register_slot(&crate::shell::perf::PERF);
-    b.add_visibility("perf.visibility", |s, shown, _tx| {
-        if !shown {
-            crate::shell::perf::on_visibility_hidden(s);
-        }
+    b.register_slot(&WORKING_STAMP);
+    b.add_visibility("perf.visibility", |s, shown, tx| {
+        crate::shell::perf::on_visibility(s, shown, tx);
     });
     b.add_close("perf.closing", |s| {
         crate::shell::perf::on_close(s);
+    });
+    b.add_close("diag_capture.closing", |s| {
+        crate::diag_capture::on_close(s);
     });
     b.add_visibility("status_toast.visibility", |s, shown, tx| {
         crate::status_toast::visibility(s, shown, tx);
@@ -385,9 +391,13 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
             false
         }
     });
+    b.schedule(stage::INGEST_LOCAL, "knobs.sync", |s, _, tx| {
+        crate::knobs::sync(s, tx)
+    });
     b.schedule(stage::INGEST_LOCAL, "glitch.poll", |s, _, tx| {
         crate::glitch::poll(s, tx)
-    });
+    })
+    .after("knobs.sync");
     // Precaution: `egg.poll` reads `reduced_motion`, which `appearance.poll` updates.
     b.schedule(stage::INGEST_LOCAL, "appearance.poll", |s, _, _| {
         crate::appearance::poll(s)
@@ -405,9 +415,13 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     language_poll.after("updater.poll");
     #[cfg(target_arch = "wasm32")]
     let _ = language_poll;
-    // Precaution: `export_logs.poll` formats completion/failure toasts via `I18N`.
+    // Precaution: `export_logs.poll` and `diag_capture.poll` format toasts via `I18N`.
     b.schedule(stage::INGEST_LOCAL, "export_logs.poll", |s, _, _| {
         crate::export_logs::poll(s)
+    })
+    .after("language.poll");
+    b.schedule(stage::INGEST_LOCAL, "diag_capture.poll", |s, _, tx| {
+        crate::diag_capture::poll(s, tx)
     })
     .after("language.poll");
 
@@ -424,7 +438,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_overlay(
         OverlayRegistration::<App>::new(crate::deep_links::DEEP_LINK_OVERLAY_ID)
             .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                let p = crate::palette::pal(s.dark(cx));
+                let p = &crate::palette::pal(s.dark(cx));
                 crate::deep_links::dialog(s, p, cx)
             })
             .above(crate::session_menu::RENAME_OVERLAY_ID)
@@ -507,17 +521,10 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     });
 
     // ── Phase 2: Derive ──────────────────────────────────────────────────────────────────────────
-    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| {
-        let changed = crate::working::sync(s, tx);
-        if changed && let Some(sid) = s.active_session_id().map(str::to_owned) {
-            s.tail_moves(&sid);
-        }
-        changed
-    });
+    b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| poll_working(s, tx));
     b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
         session_view::dock::permission::sync(s);
-        let asked = s.take_asked_dock_face();
-        if s.dock_face() != asked {
+        if s.dock_face_changed_since_stream() {
             s.morph(tx);
         }
         false
@@ -531,14 +538,16 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("disclosure.poll");
     b.schedule(stage::DERIVE_TIMELINE, "line_reveal.poll", |s, now, tx| {
-        let changed = crate::line_reveal::poll(s, now, tx);
-        if changed && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned) {
+        let outcome = crate::line_reveal::poll_outcome(s, now, tx);
+        if outcome.tail_stepped
+            && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned)
+        {
             s.tail_moves(&sid);
             if session_view::TimelineHost::smooth_timeline(s) {
                 tx.animated();
             }
         }
-        changed
+        outcome.changed()
     });
     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);
@@ -605,11 +614,9 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("narrow.poll")
     .per_server(crate::inbox_model::poll_branches);
-    // Known: reads `narrow()` and `tab_layout()` settled by `layout_state.poll` -> `narrow.poll`.
-    b.schedule(stage::REACT_SHELL, "tab_preview.poll", |s, now, tx| {
-        crate::view::tab_preview::poll(s, now, tx)
-    })
-    .after("narrow.poll");
+
+    b.schedule(stage::REACT_SHELL, "hover_prefetch.poll", crate::session::pages::poll_hover_prefetch);
+    b.schedule(stage::REACT_SHELL, "home_hover.poll", crate::view::home::list::poll_home_hover);
     b.schedule(stage::REACT_SHELL, "tab_hints.poll", |s, now, tx| {
         crate::tab_hints::poll(s, now, tx)
     });
@@ -629,7 +636,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     // ── Phase 4: Persist ─────────────────────────────────────────────────────────────────────────
     // Known: `restore.persist` runs `hydrate_restore` mutating `tabs`/`route`/`window` before
     // window, taskbar, and jump-list persistence.
-    b.schedule(stage::PERSIST_FLUSH, "windows.persist", |s, _, _| {
+    b.schedule(stage::PERSIST_FLUSH, "windows.persist", |s, now, tx| {
         if !s.persists() {
             return false;
         }
@@ -638,7 +645,8 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         if s.kernel.slots.untracked(&crate::prompt_history::PROMPTS).needs_hydrate() {
             s.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).hydrate((*s.waker).clone());
         }
-        s.poll_window();
+        crate::knobs::persist(s);
+        s.poll_window(now, tx);
         s.poll_taskbar();
         crate::jump_list::poll(s);
         // A window with its own id saves its frame itself (`windows`), as AppKit's one autosave
@@ -652,4 +660,121 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     .after("restore.persist");
     b.schedule(stage::PERSIST_FLUSH, "tab_hibernate.poll", crate::shell::tab_hibernate::poll)
         .after("windows.persist");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkingLivenessStamp {
+    running: (u64, u64),
+    inboxes: (u64, u64),
+    pending: (u64, u64),
+    sessions: (u64, u64),
+    stops: (u64, u64),
+    starts: (u64, u64),
+    unsent: (u64, u64),
+    source: (u64, u64),
+    transcripts_cell: u64,
+    checkout: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkingActiveStamp {
+    route: u64,
+    settings: u64,
+    ends: u64,
+    working: u64,
+    reduced_motion: u64,
+    language: u64,
+    knobs: u64,
+    shells: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkingStamp {
+    liveness: WorkingLivenessStamp,
+    active: WorkingActiveStamp,
+    transcripts_ver: u64,
+}
+
+#[derive(Default)]
+struct WorkingStampCell(std::cell::Cell<Option<WorkingStamp>>);
+
+static WORKING_STAMP: opencode_kernel::Slot<WorkingStampCell> = opencode_kernel::Slot::new();
+
+enum WorkingSyncMode {
+    Idle,
+    ActiveOnly,
+    Full,
+}
+
+fn working_stamp(s: &App) -> WorkingStamp {
+    use rune::Tracked;
+    WorkingStamp {
+        liveness: WorkingLivenessStamp {
+            running: (Tracked::id(&s.running), Tracked::version(&s.running)),
+            inboxes: (Tracked::id(&s.inboxes), Tracked::version(&s.inboxes)),
+            pending: (Tracked::id(&s.pending), Tracked::version(&s.pending)),
+            sessions: (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
+            stops: (Tracked::id(&s.stops), Tracked::version(&s.stops)),
+            starts: (Tracked::id(&s.queue.starts), Tracked::version(&s.queue.starts)),
+            unsent: (Tracked::id(&s.unsent), Tracked::version(&s.unsent)),
+            source: (Tracked::id(&s.source), Tracked::version(&s.source)),
+            transcripts_cell: Tracked::id(&s.transcripts),
+            checkout: s.checkout.version(),
+        },
+        active: WorkingActiveStamp {
+            route: Tracked::version(&s.route),
+            settings: Tracked::version(&s.settings),
+            ends: Tracked::version(&s.timeline_fx.ends),
+            working: Tracked::version(&s.timeline_fx.working),
+            reduced_motion: Tracked::version(&s.appearance_state.reduced_motion),
+            language: Tracked::version(&s.appearance_state.language),
+            knobs: Tracked::version(&s.diag.knobs),
+            shells: s.kernel.slots.version(&crate::subagents::SHELLS),
+        },
+        transcripts_ver: Tracked::version(&s.transcripts),
+    }
+}
+
+/// Stamp-gates `working::sync` so steady/animation/drip frames skip tracked-session scans and
+/// transcript-only SSE deltas inspect only edited session IDs via `TranscriptEdits`.
+fn poll_working(s: &mut App, tx: &mut rune::Tx) -> bool {
+    let cur = working_stamp(s);
+    let prev = s.kernel.slots.untracked(&WORKING_STAMP).0.get();
+    let mode = match prev {
+        None => WorkingSyncMode::Full,
+        Some(p) if p.liveness != cur.liveness => WorkingSyncMode::Full,
+        Some(p) if p.transcripts_ver == cur.transcripts_ver => {
+            if p.active == cur.active { WorkingSyncMode::Idle } else { WorkingSyncMode::ActiveOnly }
+        }
+        Some(p) => match s.transcript_edits.edited_sessions(cur.liveness.transcripts_cell, p.transcripts_ver, cur.transcripts_ver) {
+            None => WorkingSyncMode::Full,
+            Some(edited) => {
+                let active_sid = s.active_session_id();
+                let working = rune::Tracked::untracked(&s.timeline_fx.working);
+                let (mut flipped, mut active_edited) = (false, false);
+                for id in edited {
+                    active_edited |= active_sid == Some(id);
+                    if working.since(id).is_some() != s.subtree_busy(id) {
+                        flipped = true;
+                        break;
+                    }
+                }
+                if flipped { WorkingSyncMode::Full }
+                else if active_edited || p.active != cur.active { WorkingSyncMode::ActiveOnly }
+                else { WorkingSyncMode::Idle }
+            }
+        },
+    };
+    let changed = match mode {
+        WorkingSyncMode::Idle if crate::working::idle_tick(s, tx) => false,
+        WorkingSyncMode::Idle | WorkingSyncMode::ActiveOnly => crate::working::sync_active(s, tx),
+        WorkingSyncMode::Full => crate::working::sync(s, tx),
+    };
+    let mut stored = cur;
+    stored.active.working = rune::Tracked::version(&s.timeline_fx.working);
+    s.kernel.slots.untracked(&WORKING_STAMP).0.set(Some(stored));
+    if changed && let Some(sid) = s.active_session_id().map(str::to_owned) {
+        s.tail_moves(&sid);
+    }
+    changed
 }

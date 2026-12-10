@@ -38,12 +38,10 @@ pub enum PickerState {
     Open(Box<Open>),
 }
 
-/// The remote directory picker dialog state, holding a fallback editor so late `on_edit`
-/// callbacks never panic if fired after close.
+/// The remote directory picker dialog state.
 #[derive(Default)]
 pub struct Picker {
     pub state: PickerState,
-    scratch_input: TextEdit,
 }
 
 impl Picker {
@@ -73,13 +71,6 @@ impl Picker {
         match std::mem::take(&mut self.state) {
             PickerState::Open(o) => Some(o),
             PickerState::Closed => None,
-        }
-    }
-
-    pub(crate) fn input_mut(&mut self) -> &mut TextEdit {
-        match &mut self.state {
-            PickerState::Open(o) => &mut o.input,
-            PickerState::Closed => &mut self.scratch_input,
         }
     }
 }
@@ -160,7 +151,11 @@ pub fn pick(host: &mut dyn ProjectsHost, server: &ServerKey, title: String, tx: 
 pub fn pick_settling(host: &mut dyn ProjectsHost, server: &ServerKey, title: String, tx: &mut Tx, on_pick: OnPick, on_cancel: Option<OnCancel>) {
     let entry = host.listed_servers().into_iter().find(|e| e.key() == *server);
     let own = host.own_server_base();
-    let local = !host.is_live() || entry.as_ref().map_or_else(|| server.is_sidecar(), |e| e.conn.local(own.as_deref()));
+    let local = !host.is_live()
+        || entry.as_ref().map_or_else(
+            || server.is_sidecar() && own.as_deref().is_none_or(|url| url.is_empty() || opencode_kit::servers::loopback_origin(url).is_some()),
+            |e| e.conn.local(own.as_deref()),
+        );
     tx.instant();
     if local {
         let options = FileDialogOptions { title, ..Default::default() };
@@ -603,8 +598,16 @@ pub fn poll(host: &mut dyn ProjectsHost, tx: &mut Tx) -> bool {
     true
 }
 
-pub(crate) fn input_edit(host: &mut dyn ProjectsHost) -> &mut TextEdit {
-    host.remote_picker_mut().input_mut()
+pub(crate) fn input_edit(host: &mut dyn ProjectsHost) -> Option<&mut TextEdit> {
+    host.remote_picker_mut().open_mut().map(|o| &mut o.input)
+}
+
+/// Empties the path field, keeps focus on it, and dismisses suggestions (`showClearButton`).
+pub(crate) fn clear_input(host: &mut dyn ProjectsHost, tx: &mut Tx) {
+    let Some(o) = host.remote_picker_mut().open_mut() else { return };
+    o.input.replace_text("");
+    o.input.focused = true;
+    typed(host, tx);
 }
 
 /// Dialog-level keys for the remote picker's "More projects" overflow menu (`role="menu"`):

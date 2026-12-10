@@ -69,7 +69,13 @@ impl Server {
     /// Moves `session` to `directory` (`POST /api/session/:id/move`), waiting up to 30 s
     /// (Desktop's `WORKSPACE_MOVE_TIMEOUT_MS`).
     pub fn move_session(&self, session: &str, directory: &str) -> Result<(), WireError> {
-        self.write_within("POST", &format!("/api/session/{session}/move"), Some(serde_json::json!({ "directory": directory })), Duration::from_secs(30)).map(|_| ())
+        self.move_session_within(session, directory, Duration::from_secs(30))
+    }
+
+    /// [`Server::move_session`], waiting up to `timeout`: the server answers once the destination
+    /// has started, which a folder that boots its providers and MCP servers first can take longer.
+    pub fn move_session_within(&self, session: &str, directory: &str, timeout: Duration) -> Result<(), WireError> {
+        self.write_within("POST", &format!("/api/session/{session}/move"), Some(serde_json::json!({ "directory": directory })), timeout).map(|_| ())
     }
 
     /// Stages a revert at `message` (`POST /api/session/:id/revert/stage`).
@@ -159,7 +165,8 @@ impl Server {
         let info = v.get("data").unwrap_or(&v).clone();
         let mut messages = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        let mut cursor_retried = false;
+        'pages: loop {
             let mut page_limit: usize = 200;
             let (path, mut page) = loop {
                 // A cursor carries its order; the server refuses both together.
@@ -169,6 +176,12 @@ impl Server {
                 };
                 match self.read_inline_page(&path, page_limit == 1) {
                     Ok(v) => break (path, v),
+                    Err(e) if cursor.is_some() && !cursor_retried && e.is_invalid_cursor_error() => {
+                        cursor = None;
+                        cursor_retried = true;
+                        messages.clear();
+                        continue 'pages;
+                    }
                     Err(e) if matches!(e.kind, WireKind::TooLarge { .. } | WireKind::PartialOutput { .. }) && page_limit > 1 => {
                         page_limit = match page_limit {
                             200 => 50,

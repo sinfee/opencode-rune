@@ -133,22 +133,133 @@ pub fn parse_user_attachments(list: &Value) -> Vec<Attachment> {
     out
 }
 
+/// Explicit two-sweep grace phase for active-sweep `USER_FILES` retention so entries written by
+/// an in-flight background page worker right before `poll_pages` adopts the page are never dropped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OrphanPhase {
+    /// Referenced on the last retention sweep or freshly written by `set_user_files`.
+    #[default]
+    Live,
+    /// Observed unreferenced on one active grace sweep; evicted if still unreferenced on the next.
+    GraceOnce,
+}
+
+fn step_orphan(phase: &mut OrphanPhase, kept: bool) -> bool {
+    match (*phase, kept) {
+        (_, true) => {
+            *phase = OrphanPhase::Live;
+            true
+        }
+        (OrphanPhase::Live, false) => {
+            *phase = OrphanPhase::GraceOnce;
+            true
+        }
+        (OrphanPhase::GraceOnce, false) => false,
+    }
+}
+
+struct UserFileEntry {
+    files: Arc<[Attachment]>,
+    phase: OrphanPhase,
+}
+
 /// User messages' files, by message id. `Message::User` has no field for them, so apps that
 /// build one as a literal keep compiling; `parse_message` fills this and apps read it.
-fn user_file_store() -> &'static Mutex<HashMap<String, Arc<[Attachment]>>> {
-    static STORE: OnceLock<Mutex<HashMap<String, Arc<[Attachment]>>>> = OnceLock::new();
+fn user_file_store() -> &'static Mutex<HashMap<String, UserFileEntry>> {
+    static STORE: OnceLock<Mutex<HashMap<String, UserFileEntry>>> = OnceLock::new();
     STORE.get_or_init(Default::default)
 }
 
-/// Keeps only the user messages `keep` says are still held (`model::retain_user_messages`).
-pub(crate) fn retain_user_files(keep: &dyn Fn(&str) -> bool) -> bool {
+/// Returns `true` when `USER_FILES` currently holds at least one entry.
+pub fn has_user_files() -> bool {
+    !user_file_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+}
+
+/// Approximate heap bytes retained by the global `USER_FILES` store, deduplicating shared
+/// `Arc<[u8]>` payloads against `seen_bytes`.
+pub fn user_files_bytes(seen_bytes: &mut std::collections::HashSet<usize>) -> usize {
+    let store = user_file_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut total = store
+        .capacity()
+        .saturating_mul(std::mem::size_of::<String>() + std::mem::size_of::<UserFileEntry>() + 1);
+    for (id, entry) in store.iter() {
+        total = total
+            .saturating_add(id.capacity())
+            .saturating_add(entry.files.len().saturating_mul(std::mem::size_of::<Attachment>()));
+        for att in entry.files.iter() {
+            let raw = if !att.bytes.is_empty()
+                && seen_bytes.insert(Arc::as_ptr(&att.bytes).cast::<()>() as usize)
+            {
+                att.bytes.len()
+            } else {
+                0
+            };
+            total = total
+                .saturating_add(att.mime.capacity())
+                .saturating_add(att.name.capacity())
+                .saturating_add(raw)
+                .saturating_add(att.media.as_ref().map_or(0, String::capacity));
+        }
+    }
+    total
+}
+
+/// Keeps only the user messages `keep` says are still held (`model::retain_user_messages`),
+/// returning evicted attachment slices so callers can drop multi-MiB blobs outside the lock and
+/// off the UI thread.
+pub(crate) fn retain_user_files_detached(keep: &dyn Fn(&str) -> bool) -> Vec<Arc<[Attachment]>> {
     let mut store = user_file_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let before = store.len();
-    store.retain(|id, _| keep(id));
+    let evicted: Vec<Arc<[Attachment]>> = store
+        .extract_if(|id, entry| {
+            if keep(id) {
+                entry.phase = OrphanPhase::Live;
+                false
+            } else {
+                true
+            }
+        })
+        .map(|(_, entry)| entry.files)
+        .collect();
     if store.capacity() > store.len().saturating_mul(2).saturating_add(64) {
         store.shrink_to_fit();
     }
-    store.len() != before
+    evicted
+}
+
+/// Like [`retain_user_files_grace`], returning evicted attachment slices for off-UI-thread drops.
+pub fn retain_user_files_grace_detached(keep: &dyn Fn(&str) -> bool) -> (bool, Vec<Arc<[Attachment]>>) {
+    let mut store = user_file_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if store.is_empty() {
+        return (false, Vec::new());
+    }
+    let mut has_graced = false;
+    let evicted: Vec<Arc<[Attachment]>> = store
+        .extract_if(|id, entry| {
+            let keep_entry = step_orphan(&mut entry.phase, keep(id) || super::cold_chunks::is_live_user_id(id));
+            if keep_entry && entry.phase == OrphanPhase::GraceOnce {
+                has_graced = true;
+            }
+            !keep_entry
+        })
+        .map(|(_, entry)| entry.files)
+        .collect();
+    if store.capacity() > store.len().saturating_mul(2).saturating_add(64) {
+        store.shrink_to_fit();
+    }
+    let dropped = !evicted.is_empty();
+    drop(store);
+    if dropped {
+        extras_changed();
+    }
+    (has_graced, evicted)
+}
+
+/// Two-sweep grace retention for `USER_FILES` on active periodic sweeps: an unreferenced entry
+/// moves from `Live` to `GraceOnce` on the first sweep and is evicted only if still unreferenced
+/// on a later grace sweep (callers enforce the inter-sweep delay). Returns `true` when at least
+/// one entry remains in `GraceOnce` awaiting confirmation.
+pub fn retain_user_files_grace(keep: &dyn Fn(&str) -> bool) -> bool {
+    retain_user_files_grace_detached(keep).0
 }
 
 /// Moves whenever a prompt's files, comments or path attachments change: what a prompt's row
@@ -167,19 +278,30 @@ pub(crate) fn extras_changed() {
 
 /// The files on user message `id` (empty when it has none).
 pub fn user_files(id: &str) -> Arc<[Attachment]> {
-    user_file_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned().unwrap_or_else(|| Arc::from([]))
+    user_file_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id)
+        .map(|entry| entry.files.clone())
+        .unwrap_or_else(|| Arc::from([]))
 }
 
 /// Records the files on user message `id`, as a local echo of a sent prompt has them.
 pub fn set_user_files(id: &str, files: Vec<Attachment>) {
     let mut store = user_file_store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // A cached page and its refresh describe the same immutable prompt. Preserve the bytes'
-    // identity so clients can keep already-decoded images while the refresh is parsed.
-    if store.get(id).is_some_and(|old| old.as_ref() == files.as_slice()) { return; }
+    // identity so clients can keep already-decoded images while the refresh is parsed, and clear
+    // any pending `GraceOnce` mark so an in-flight refresh is never dropped on the next sweep.
+    if let Some(old) = store.get_mut(id)
+        && old.files.as_ref() == files.as_slice()
+    {
+        old.phase = OrphanPhase::Live;
+        return;
+    }
     if files.is_empty() {
         if store.remove(id).is_some() { extras_changed(); }
     } else {
-        store.insert(id.to_owned(), files.into());
+        store.insert(id.to_owned(), UserFileEntry { files: files.into(), phase: OrphanPhase::Live });
         extras_changed();
     }
 }

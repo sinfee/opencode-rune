@@ -61,6 +61,18 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn sidebar_shown_w(&self) -> f32 {
         0.0
     }
+    /// Whether the left navigation sidebar's resize handle is actively dragging.
+    fn sidebar_resizing(&self) -> bool {
+        false
+    }
+    /// Whether an active drag affecting `pane` should commit on 32 pt bucket boundaries (either a
+    /// mounted plugin subscribes to `Dep::SideWidth` or `pane` shows a panel tab whose
+    /// `props.width`/`props.height` breakpoints or terminal PTY grid update on 32 pt spans). All
+    /// 31/32 pixels within each bucket remain zero-commit (`Tx::live_only()`).
+    fn needs_drag_bucket_commits(&self, pane: SessionPane) -> bool {
+        let _ = pane;
+        false
+    }
     /// Default pane a new dockable panel (e.g. terminal) opens in (`Settings › Terminal`).
     fn dock_placement(&self) -> DockPlacement {
         DockPlacement::Side
@@ -114,9 +126,9 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     }
 
     /// Resolves a stored closed-tab icon without waking dormant plugin VMs.
-    fn resolve_closed_icon(&self, key: &str, name: Option<&str>) -> &'static rune::Icon {
+    fn resolve_closed_icon(&self, key: &str, name: Option<&str>) -> rune::IconSource {
         let _ = key;
-        crate::icon_by_name(name)
+        crate::icon_by_name(name).into()
     }
 
     /// Monotonic version of plugin-contributed panel surfaces for region memoization.
@@ -211,6 +223,11 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     /// Wakes dormant plugins that contribute panel launchers; returns `true` if any woke.
     fn wake_panel_launchers(&mut self) -> bool {
         false
+    }
+    /// Wakes dormant plugins owning stored tabs (and matching file viewers) in `session_id`'s
+    /// side/split (`bottom == false`) or bottom (`bottom == true`) pane before it opens.
+    fn wake_pane_plugins(&mut self, session_id: &str, bottom: bool) {
+        let _ = (session_id, bottom);
     }
 
     /// Forwards an IME event to the active native panel surface.

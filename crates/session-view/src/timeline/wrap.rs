@@ -7,8 +7,27 @@
 use rune::{El, col, el};
 
 use crate::TimelineHost;
+use crate::detail::Category;
 
 use super::{RowContent, RowSpec, turn_words};
+
+/// Bottom feather (points) for compact single-line 28 pt rows (`Subagent`, `CompactionQueued`,
+/// and closed `folds()` triggers) so a 24 pt stack mask neither buries a 28 pt arrival nor leaves
+/// a 0 pt razor cut.
+const COMPACT_FEATHER: f32 = 10.0;
+/// Bottom feather (points) for subtle 16 pt turn hairline dividers (`d-*`).
+const DIVIDER_FEATHER: f32 = 6.0;
+
+/// How a foldable row ([`RowSpec::folds`]) clips and feathers its moving bottom edge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoldEdge {
+    /// Open container or multi-line error (`#1362`): `0.0` feather so nested cards never clip.
+    Open,
+    /// Springing shut (`Disclosure::Shutting`): clips and feathers over `FOLD_FEATHER`.
+    Closing,
+    /// Closed single-line 28 pt trigger: enters with a proportional 10 pt bottom feather.
+    Closed,
+}
 
 impl RowSpec {
     /// A row that folds open and shut under its header, held in `expanded` by its row key or
@@ -31,14 +50,18 @@ impl RowSpec {
     /// opens `r-{msg}-{index}`, a question row (`q-`) opens `question-{id}`, a call's row
     /// (`p-`) opens its call (`tool:{id}`), a notice's event row (`n-`) opens `ev-{id}`, a
     /// changed-files row (`td-`) opens its `turn-diff:{id}`, and a turn's group keeps what its
-    /// block was built with (`RowContent::Turn`'s `fold`: a group of thoughts alone opens by
-    /// its first thought's row, work alone by its events row).
+    /// block was built with (`TurnRowKind::Group`'s / `TurnRowKind::Fallback`'s `fold`: a group of
+    /// thoughts alone opens by its first thought's row, work alone by its events row).
     pub(super) fn disclosure(&self) -> std::borrow::Cow<'_, str> {
         use std::borrow::Cow;
-        if let RowContent::Turn { fold, .. } = &self.content
-            && !fold.is_empty()
+        if let RowContent::Turn { detail, .. } = &self.content
+            && let super::TurnRowKind::Group { fold: Some(fold), .. }
+            | super::TurnRowKind::Fallback { fold: Some(fold) } = &detail.kind
         {
-            return Cow::Borrowed(fold.as_str());
+            return Cow::Borrowed(fold);
+        }
+        if let RowContent::PendingNotice(id, _, _) = &self.content {
+            return Cow::Owned(format!("ev-{id}"));
         }
         let fit = |head: &str, next: &str| self.key.strip_prefix(head).map(|rest| Cow::Owned(format!("{next}{rest}")));
         fit("th-", "r-")
@@ -56,12 +79,45 @@ impl RowSpec {
         if crate::disclosure::is_shutting(s, &self.disclosure()) {
             return true;
         }
+        if let Some(id) = self.key.strip_prefix("c-ev-")
+            && crate::disclosure::is_shutting(s, &format!("ev-{id}"))
+        {
+            return true;
+        }
         if let Some(id) = self.key.strip_prefix("p-") {
             let base = crate::tools::key(id);
             return crate::disclosure::is_shutting(s, &format!("{base}/output"))
                 || crate::disclosure::is_shutting(s, &format!("{base}-error"));
         }
         self.key.strip_prefix("q-").is_some_and(|id| crate::disclosure::is_shutting(s, &crate::tools::key(id)))
+    }
+
+    /// Classifies a foldable row's bottom-edge feather phase (`Open`, `Closing`, or `Closed`).
+    /// Multi-line rows (`e-`, `Calls::Files`) and any unmatched disclosure default to `Open`
+    /// (`0.0` feather) so outer rows never clip or fade nested cards (#1362).
+    fn fold_edge_state<S: TimelineHost>(&self, s: &S, body_open: Option<bool>) -> FoldEdge {
+        if self.shutting(s) {
+            return FoldEdge::Closing;
+        }
+        if let Some(open) = body_open {
+            return if open { FoldEdge::Open } else { FoldEdge::Closed };
+        }
+        let detail = s.timeline_detail();
+        let closed = if self.key.starts_with("th-") {
+            !crate::disclosure::is_open(s, &self.disclosure(), detail.expanded(Category::Thinking))
+        } else if self.key.starts_with("c-") {
+            let d = self.disclosure();
+            let ev_open = self.key.strip_prefix("c-ev-").is_some_and(|id| s.expanded().contains(&format!("ev-{id}")));
+            !crate::disclosure::is_open(s, &d, d.starts_with("r-") && detail.expanded(Category::Thinking)) && !ev_open
+        } else if self.key.starts_with("n-")
+            || matches!(self.content, RowContent::Compaction { piece: crate::compaction::Piece::Quiet, .. })
+        {
+            !s.expanded().contains(&self.disclosure())
+        } else {
+            // `e-` (`RowContent::Error`) and any unmatched disclosure stay at `0.0` feather (#1362).
+            false
+        };
+        if closed { FoldEdge::Closed } else { FoldEdge::Open }
     }
 
     /// The disclosure key of the fold a prompt row holds open: its long prompt (`fold.rs`), or
@@ -85,11 +141,79 @@ impl RowSpec {
     }
 
     pub(super) fn wrap<S: TimelineHost>(&self, s: &S, el: El) -> El {
-        self.wrap_row(s, None, el, None)
+        self.wrap_row(s, None, el, None, None, crate::style::content_w(), 0.0)
+    }
+
+    pub(super) fn wrap_at<S: TimelineHost>(&self, s: &S, max_w: f32, pl: f32, el: El) -> El {
+        self.wrap_row(s, None, el, None, None, max_w, pl)
+    }
+
+    pub(super) fn wrap_question<S: TimelineHost>(
+        &self,
+        s: &S,
+        id: &str,
+        status: &opencode_kit::model::ToolStatus,
+        payload: &opencode_kit::model::ToolPayload,
+        el: El,
+    ) -> El {
+        let open = crate::question_row::is_open(s, id, status, payload);
+        self.wrap_row(s, None, el, None, Some(open), crate::style::content_w(), 0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wrap_calls<S: TimelineHost>(
+        &self,
+        s: &S,
+        session: &str,
+        kind: crate::turns::Calls,
+        steps: &[crate::turns::Step<'_>],
+        live: bool,
+        after_changes: bool,
+        el: El,
+    ) -> El {
+        let open = match kind {
+            crate::turns::Calls::Files => true,
+            crate::turns::Calls::Reads => s.expanded().contains(&self.disclosure()),
+            crate::turns::Calls::One => steps.first().and_then(crate::turns::Step::tool_ref).is_some_and(|t| {
+                !t.files.is_empty() || {
+                    let cx = crate::tools::Ctx { session, live, sticky: 0.0 };
+                    let call = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
+                    crate::tools::shows_body_with(s, cx, &call, after_changes)
+                }
+            }),
+        };
+        self.wrap_row(s, None, el, None, Some(open), crate::style::content_w(), 0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wrap_block<S: TimelineHost>(
+        &self,
+        s: &S,
+        session: &str,
+        blocks: &[crate::turns::Block<'_>],
+        block: usize,
+        live: bool,
+        flat_exec: bool,
+        el: El,
+    ) -> El {
+        match blocks.get(block) {
+            Some(crate::turns::Block::Question { id, status, payload, .. }) => {
+                self.wrap_question(s, id, status, payload, el)
+            }
+            Some(crate::turns::Block::Calls { kind, steps, .. }) => {
+                let after = *kind == crate::turns::Calls::One
+                    && flat_exec
+                    && steps.first().and_then(crate::turns::Step::tool_ref).is_some_and(|t| {
+                        crate::turns::script_output_for_blocks(blocks, true).after_changes.contains(t.id)
+                    });
+                self.wrap_calls(s, session, *kind, steps, live, after, el)
+            }
+            _ => self.wrap(s, el),
+        }
     }
 
     pub(super) fn wrap_tail<S: TimelineHost>(&self, s: &S, el: El, fold: super::tail::TailFold) -> El {
-        self.wrap_row(s, None, el, Some(fold))
+        self.wrap_row(s, None, el, Some(fold), None, crate::style::content_w(), 0.0)
     }
 
     /// A prompt's row: [`Self::wrap`] with its turn heading first, so a reader reaches the
@@ -108,12 +232,25 @@ impl RowSpec {
             .role("heading")
             .level(2)
             .label(turn_words(turn, more, text));
-        self.wrap_row(s, Some(heading), bubble, None)
+        self.wrap_row(s, Some(heading), bubble, None, None, crate::style::content_w(), 0.0)
     }
 
-    fn wrap_row<S: TimelineHost>(&self, s: &S, heading: Option<El>, el: El, tail_fold: Option<super::tail::TailFold>) -> El {
-        // The room between two rows is the upper row's, under what it shows (`rhythm`).
-        let row = col().w_full().max_w(crate::style::content_w()).pb(self.room_under(s)).children(heading).child(el);
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_row<S: TimelineHost>(
+        &self,
+        s: &S,
+        heading: Option<El>,
+        el: El,
+        tail_fold: Option<super::tail::TailFold>,
+        body_open: Option<bool>,
+        max_w: f32,
+        pl: f32,
+    ) -> El {
+        // Inter-turn and pre-divider spacing lives in standalone `RowContent::Gap` rows so
+        // collapsible rows clip cleanly at their own bottom edge without overhanging padding.
+        let row = col().w_full().max_w(max_w);
+        let row = if pl > 0.0 { row.pl(pl) } else { row };
+        let row = row.children(heading).child(el);
         let row = if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. }) && s.smooth_timeline() {
             row.joined_row_face("bubble")
         } else { row };
@@ -143,9 +280,21 @@ impl RowSpec {
         } else if matches!(self.content, RowContent::PendingFooter) {
             // Moves on the exact same SLIDE spring as the steer bubbles above it; soft 12 pt
             // feather ensures delivery unmount never hard-slices the label while collapsing.
-            row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0)
-        } else if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. }) {
-            // Joined steers collapse meta-room 28 -> 0 pt smoothly on the house glide spring.
+            // Enter holds opacity at 0 while `presence < 0.45` so the first rising steer bubble
+            // clears the footer band before "Pending" eases in, keeps opacity at 1.0 while mounted
+            // across subsequent steers, and fades smoothly out on delivery unmount.
+            let row = row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0);
+            if s.smooth_timeline() && !s.reduced_motion() {
+                let mut tr = rune::Transition::opacity()
+                    .springs(rune::SpringPair::new(opencode_ui::roll::SLIDE, rune::Spring::new(0.16, 0.0)));
+                tr.insertion.opacity_window = (0.45, 1.0);
+                row.transition(tr)
+            } else {
+                row.transition(rune::Transition::none())
+            }
+        } else if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. } | RowContent::TurnFooter { .. }) {
+            // User/Pending prompts and sealed TurnFooters (growing their bottom `under` room when
+            // a new prompt lands below) glide on SLIDE with zero feather mask over Copy/meta.
             row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(0.0)
         } else if self.folds() {
             // A fold glides on its own quick spring, however long it is. Shutting, what it showed
@@ -153,11 +302,17 @@ impl RowSpec {
             // moves: a short group lands first, and its steps flashed over the rows below (t1107).
             // An open group is a container: a tool or file toggling inside it moves its height, so
             // it feathers nothing and its cards and trailing Output rows are never faded or
-            // clipped by a child's fold (#1362). Only the row folding itself shut feathers.
-            let closing = self.shutting(s);
-            let rising_tall = s.expanded().opening_tail_skip(&self.disclosure()).is_some_and(|skip| skip > 0);
-            let row = if closing { row.clip_soft(0.0) } else { row };
-            let feather = if closing { k.get(&crate::disclosure::FOLD_FEATHER) } else { 0.0 };
+            // clipped by a child's fold (#1362). While closed (such as when mounting at the live
+            // tail), it keeps a proportional 10 pt feather instead of a 0 pt razor cut.
+            let disc_state = s.expanded().get(&self.disclosure());
+            let rising_tall = matches!(disc_state, Some(crate::disclosure::Disclosure::OpeningTail { skip, .. }) if skip > 0);
+            let shutting_tail = matches!(disc_state, Some(crate::disclosure::Disclosure::Shutting { skip, .. }) if skip > 0);
+            let fold_edge = k.get(&crate::disclosure::FOLD_FEATHER);
+            let (row, feather) = match self.fold_edge_state(s, body_open) {
+                FoldEdge::Closing => (row.clip_soft(0.0), if shutting_tail { 0.0 } else { fold_edge }),
+                FoldEdge::Open => (row, 0.0),
+                FoldEdge::Closed => (row, COMPACT_FEATHER.min(fold_edge)),
+            };
             let spring = if rising_tall { crate::knobs::growth(k) } else { crate::disclosure::fold(k) };
             row.fold_glide(spring).fold_feather(feather)
         } else if matches!(self.content, RowContent::TurnDiff { .. }) {
@@ -167,6 +322,14 @@ impl RowSpec {
             let closing = crate::disclosure::is_shutting(s, &self.disclosure());
             let row = if closing { row.clip_soft(0.0) } else { row };
             row.fold_glide(crate::disclosure::fold(k)).fold_feather(k.get(&crate::disclosure::FOLD_FEATHER))
+        } else if self.key.starts_with("a-") || matches!(self.content, RowContent::CompactionQueued(_)) {
+            // Compact single-line subagent events and queued-compaction dividers use a proportional
+            // 10 pt bottom feather so a 24 pt stack mask never buries a 28 pt row on arrival.
+            let feather = COMPACT_FEATHER.min(k.get(&crate::disclosure::FOLD_FEATHER));
+            row.fold_glide(crate::disclosure::fold(k)).fold_feather(feather)
+        } else if matches!(self.content, RowContent::TurnDivider(_)) {
+            let feather = DIVIDER_FEATHER.min(k.get(&crate::disclosure::FOLD_FEATHER));
+            row.fold_glide(crate::disclosure::fold(k)).fold_feather(feather)
         } else {
             // Finished content opens in one quick glide, which a pinned timeline follows.
             row.arrives_whole()

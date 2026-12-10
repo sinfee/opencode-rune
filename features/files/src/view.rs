@@ -9,7 +9,7 @@ use std::rc::Rc;
 use opencode_ui::keymap::Bind;
 use opencode_ui::panel_chrome as chrome;
 use opencode_ui::popup::{Item, Menu};
-use rune::{Anim, Color, El, GrowthSpec, KeyEvent, PointerPress, ScrollPos, TextEdit, Tx, col, el, icon, row, text};
+use rune::{Anim, Color, Direction, El, GrowthSpec, KeyEvent, PointerPress, ScrollPos, Span, TextEdit, Tx, col, el, icon, rich, row, text};
 use rune_kit::diff::FileStatus;
 use rune_theme_opencode::icons as ic;
 use rune_theme_opencode::tree_icons;
@@ -149,13 +149,7 @@ pub fn files_sidebar<H: FilesHost + 'static>(
     );
 
     let list_area = if !ws.tree_load.is_ready() {
-        col()
-            .key("files-tree-loading")
-            .w_full()
-            .grow(1.0)
-            .px(10.0)
-            .pt(8.0)
-            .child(text(opencode_i18n::t!("ui.sessionReview.image.loading")).font(UI_SMALL).color(p.muted))
+        tree_status_view::<H>(p, session_id, ws.tree_load)
     } else if s.files().filter.text.trim().is_empty() {
         workspace_tree_view::<H>(p, session_id, ws, active_path, None)
     } else {
@@ -170,6 +164,39 @@ pub fn files_sidebar<H: FilesHost + 'static>(
         .child(header)
         .child(filter_box)
         .child(list_area.pt(4.0))
+}
+
+/// Loading placeholder or retryable error shown while a workspace tree root has not landed.
+pub fn tree_status_view<H: FilesHost + 'static>(p: &Pal, session_id: &str, load: crate::TreeLoad) -> El {
+    if load.is_failed() {
+        let sid = session_id.to_owned();
+        let retry = opencode_ui::widgets::button(opencode_i18n::t!("common.retry"), rune_kit::ButtonVariant::Neutral)
+            .size(rune_kit::ButtonSize::Small)
+            .on_press(move |s: &mut H, tx: &mut Tx| {
+                tx.instant();
+                ops::retry_workspace_files(s, &sid);
+            })
+            .build(&opencode_ui::palette::kit(p))
+            .key("files-tree-retry")
+            .self_start();
+        return col()
+            .key("files-tree-failed")
+            .role("status")
+            .w_full()
+            .grow(1.0)
+            .gap(8.0)
+            .px(10.0)
+            .pt(8.0)
+            .child(text(opencode_i18n::t!("dialog.directory.readError")).font(UI_SMALL).color(p.muted).wrap())
+            .child(retry);
+    }
+    col()
+        .key("files-tree-loading")
+        .w_full()
+        .grow(1.0)
+        .px(10.0)
+        .pt(8.0)
+        .child(text(opencode_i18n::t!("ui.sessionReview.image.loading")).font(UI_SMALL).color(p.muted))
 }
 
 /// The workspace's folders and files, its folders opening as they're pressed. A file's row opens
@@ -242,9 +269,9 @@ pub fn workspace_tree_view<H: FilesHost + 'static>(
                 let expanded = if is_dir { Some(tr.expanded.unwrap_or(false)) } else { None };
                 let mut r = chrome::tree_row_in(&pal, &node.name, tr.depth, expanded, glyph, active, chrome::PIERRE)
                     .position_in_set(i + 1, count)
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| on_tree_row_press(s, &id_click, is_dir, tx));
+                    .on_press(move |s: &mut H, tx: &mut Tx| on_tree_row_press(s, &id_click, is_dir, tx));
                 if !is_dir {
-                    r = r.on_double_press_tx(move |s: &mut H, tx: &mut Tx| {
+                    r = r.on_double_press(move |s: &mut H, tx: &mut Tx| {
                         ops::open_workspace_file_or_page(s, &id_dbl, false, tx);
                     });
                 }
@@ -359,26 +386,31 @@ pub fn filtered_files_view<H: FilesHost + 'static>(
                     .map_or(i == 0, |hp| hp == path);
                 let active = act_owned.as_deref() == Some(path.as_str());
                 let on = active || highlighted;
-                let name = opencode_kit::path::basename(path);
-                let dir = &path[..path.len() - name.len()];
+                let trimmed = opencode_kit::path::trim(path);
+                let (dir, name) = opencode_kit::path::split(path);
                 let (click_p, dbl_p) = (path.clone(), path.clone());
                 let t = tree_icons::file(name);
                 // `file-tree-v2-row` (`packages/gui-plugins/src/file/list.tsx:201-206`): 28 tall,
                 // 8 in, 6 apart, 6 round; folder muted, filename `text-text-base` (v1 `--text-base`,
                 // `#6f6f6f` / `#a0a0a0`, selected or not), both `.text-12-medium`.
-                let label = row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .mr(12.0)
-                    .children((!dir.is_empty()).then(|| text(dir.to_owned()).font(LIST_LABEL).color(pal.muted)))
-                    .child(
-                        text(name.to_owned())
-                            .font(LIST_LABEL)
-                            .color(pal.v1_text_base)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate_fade(),
-                    );
+                // Single head-elided rich text keeps the filename whole and flush against `dir/`
+                // instead of crushing `name` beside an un-shrunk directory prefix.
+                let label = if !dir.is_empty() && !name.is_empty() {
+                    rich(trimmed.to_owned(), vec![Span::new(dir.len(), trimmed.len()).color(pal.v1_text_base)])
+                        .font(LIST_LABEL)
+                        .color(pal.muted)
+                        .truncate_head()
+                } else {
+                    text(trimmed.to_owned())
+                        .font(LIST_LABEL)
+                        .color(if dir.is_empty() { pal.v1_text_base } else { pal.muted })
+                        .truncate_fade()
+                }
+                .dir(Direction::Ltr)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .mr(12.0);
                 let r = row()
                     .w_full()
                     .h(LIST_ROW_H)
@@ -391,8 +423,8 @@ pub fn filtered_files_view<H: FilesHost + 'static>(
                     .hover_motion(INSTANT, INSTANT)
                     .role("option")
                     .checked(highlighted)
-                    .on_press_tx(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &click_p, true, tx))
-                    .on_double_press_tx(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &dbl_p, false, tx))
+                    .on_press(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &click_p, true, tx))
+                    .on_double_press(move |s: &mut H, tx: &mut Tx| ops::open_workspace_file_or_page(s, &dbl_p, false, tx))
                     .child(icon(t.icon(), 16.0).color(if on { t.color(pal.dark) } else { pal.icon_muted }))
                     .child(label);
                 let status = kinds.as_ref().and_then(|k| k.get(path.as_str())).and_then(|k| kind_status(k));
@@ -554,6 +586,29 @@ thread_local! {
 
 fn scroll_slot(key: &str, sid: &str) -> String {
     format!("{key}\0{sid}")
+}
+
+/// Drops scroll/width entries for closed sessions when memory reclamation runs.
+pub(crate) fn retain_tree_state(keep: &impl Fn(&str) -> bool) {
+    let retain_key = |slot: &String| slot.rsplit_once('\0').is_none_or(|(_, sid)| keep(sid));
+    TREE_SCROLLS.with_borrow_mut(|m| {
+        m.retain(|k, _| retain_key(k));
+        if m.len().saturating_mul(4) < m.capacity() && m.capacity() > 16 {
+            m.shrink_to(m.len().saturating_mul(2));
+        }
+    });
+    TREE_VIEWPORT_W.with_borrow_mut(|m| {
+        m.retain(|k, _| retain_key(k));
+        if m.len().saturating_mul(4) < m.capacity() && m.capacity() > 16 {
+            m.shrink_to(m.len().saturating_mul(2));
+        }
+    });
+    TREE_WIDTHS.with_borrow_mut(|m| {
+        m.retain(|k, _| retain_key(k));
+        if m.len().saturating_mul(4) < m.capacity() && m.capacity() > 16 {
+            m.shrink_to(m.len().saturating_mul(2));
+        }
+    });
 }
 
 /// Pages session `sid`'s tree scroller `key` by `pages` as Chromium pages an `overflow: auto` box

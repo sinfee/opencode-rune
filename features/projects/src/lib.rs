@@ -21,7 +21,7 @@ use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use opencode_kit::client::{DEFAULT_SERVER, Write};
-use opencode_kit::model::{LocationInfo, Project, ProjectIcon, SessionInfo};
+use opencode_kit::model::{LocationInfo, OptTimestamp, Project, ProjectIcon, SessionInfo, SessionOutcome, SharedStr, intern_agent_opt, intern_directory, intern_model_opt, intern_project};
 use opencode_kit::path;
 use opencode_kit::servers::ServerKey;
 use rune::{Tracked, Tx};
@@ -66,6 +66,8 @@ pub struct ProjectsInner {
 pub struct ProjectsState {
     /// Projects this client has opened or used, most recent first.
     pub used: Tracked<Vec<String>>,
+    /// Projects closed from this client until used again (`server.closedProjectIDs`, `opencode#69108`).
+    pub closed: Tracked<Vec<String>>,
     state: Tracked<ProjectsInner>,
 }
 
@@ -87,7 +89,7 @@ impl DerefMut for ProjectsState {
 impl ProjectsState {
     /// Per-window cell ID of the sidebar/organize/Home project state.
     #[inline]
-    pub fn state_id(&self) -> u32 { Tracked::id(&self.state) }
+    pub fn state_id(&self) -> u64 { Tracked::id(&self.state) }
 
     /// Monotonic write version of the window-scoped sidebar/organize/Home project state.
     #[inline]
@@ -181,6 +183,15 @@ pub fn load_used_projects(host: &dyn ProjectsHost, server_base: &str) -> Option<
     Some(list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
 }
 
+/// Reads saved closed project IDs for `server_base` from `opencode.global.dat` (`server.closedProjectIDs`).
+pub fn load_closed_projects(host: &dyn ProjectsHost, server_base: &str) -> Vec<String> {
+    let Some(v) = host.storage_read_json(home::GLOBAL, "server") else { return Vec::new() };
+    let Some(list) = v["closedProjectIDs"].get(used_projects_scope(host, server_base)).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()
+}
+
 /// Seeds `project_state.used` from saved state, or from open tabs and loaded sessions.
 pub fn init_used_projects(host: &mut dyn ProjectsHost, saved: Option<Vec<String>>) {
     let mut seen = HashSet::new();
@@ -224,7 +235,13 @@ pub fn init_used_projects(host: &mut dyn ProjectsHost, saved: Option<Vec<String>
             }
         }
     }
-    *host.project_state_mut().used = used;
+    let closed = host
+        .live_server()
+        .map(|s| load_closed_projects(host, &s.base))
+        .unwrap_or_default();
+    let st = host.project_state_mut();
+    *st.used = used;
+    *st.closed = closed;
 }
 
 /// Marks project `id` as used most recently by this client and saves the list in live mode.
@@ -238,20 +255,36 @@ pub fn touch_project(host: &mut dyn ProjectsHost, id: &str) {
     {
         host.projects_mut()[idx].active = now;
     }
-    let already_first = {
+    let dir = host.project(id).map(|p| opencode_servers::home::same_directory_key(&p.directory));
+    let reopen_ids: HashSet<String> = host
+        .projects()
+        .iter()
+        .filter(|p| p.id == id || dir.as_deref().is_some_and(|d| opencode_servers::home::same_directory_key(&p.directory) == d))
+        .map(|p| p.id.clone())
+        .collect();
+    let (already_first, was_closed) = {
         let used = Tracked::untracked(&host.project_state().used);
-        used.first().map(String::as_str) == Some(id) && !used[1..].iter().any(|x| x == id)
+        let closed = Tracked::untracked(&host.project_state().closed);
+        (
+            used.first().map(String::as_str) == Some(id) && !used[1..].iter().any(|x| x == id),
+            closed.iter().any(|x| x == id || reopen_ids.contains(x)),
+        )
     };
-    if !already_first {
-        let used = &mut *host.project_state_mut().used;
-        used.retain(|x| x != id);
-        used.insert(0, id.to_owned());
+    if !already_first || was_closed {
+        let st = host.project_state_mut();
+        if !already_first {
+            st.used.retain(|x| x != id);
+            st.used.insert(0, id.to_owned());
+        }
+        if was_closed {
+            st.closed.retain(|x| x != id && !reopen_ids.contains(x));
+        }
         save_used_projects(host);
     }
 }
 
-/// Persists `project_state.used` to `opencode.global.dat` (`server.usedProjectIDs`) when live and
-/// persistence is enabled.
+/// Persists `project_state.used` and `project_state.closed` to `opencode.global.dat`
+/// (`server.usedProjectIDs` and `server.closedProjectIDs`) when live and persistence is enabled.
 pub fn save_used_projects(host: &mut dyn ProjectsHost) {
     let Some(base) = host.live_server().map(|s| s.base.clone()) else { return };
     if !host.persists() {
@@ -259,12 +292,22 @@ pub fn save_used_projects(host: &mut dyn ProjectsHost) {
     }
     let scope = used_projects_scope(host, &base);
     let ids = host.project_state().used.to_vec();
+    let closed_ids = host.project_state().closed.to_vec();
     storage_update_host(host, home::GLOBAL, "server", |m| {
         let used = m.entry("usedProjectIDs").or_insert_with(|| Value::Object(Map::new()));
         if let Some(used) = used.as_object_mut() {
-            used.insert(scope, json!(ids));
+            used.insert(scope.clone(), json!(ids));
+        }
+        let closed = m.entry("closedProjectIDs").or_insert_with(|| Value::Object(Map::new()));
+        if let Some(closed) = closed.as_object_mut() {
+            closed.insert(scope, json!(closed_ids));
         }
     });
+}
+
+/// Whether project `id` is closed on the active server until used again (`opencode#69108`).
+pub fn is_project_closed(host: &dyn ProjectsHost, id: &str) -> bool {
+    !id.is_empty() && host.project_state().closed.iter().any(|c| c == id)
 }
 
 /// All projects on the server, most recently active first, one per directory
@@ -338,6 +381,11 @@ pub fn hide_project(host: &mut dyn ProjectsHost, id: &str, tx: &mut Tx) {
     {
         let st = host.project_state_mut();
         st.used.retain(|x| !drop_ids.contains(x) && x != id);
+        for cid in drop_ids.iter().map(String::as_str).chain(std::iter::once(id)) {
+            if !cid.is_empty() && !st.closed.iter().any(|x| x == cid) {
+                st.closed.push(cid.to_owned());
+            }
+        }
         st.home_menu_open = false;
     }
     save_used_projects(host);
@@ -499,10 +547,10 @@ pub fn apply_project_opened(
     host.set_status(format!("Live · {server_label}"));
     if let Some(mut info) = session {
         if info.project.is_empty() || info.project == "global" {
-            info.project.clone_from(&project_id);
+            info.project = intern_project(&project_id);
         }
         if info.directory.is_empty() {
-            info.directory = dir;
+            info.directory = intern_directory(&dir);
         }
         let sid = info.id.clone();
         host.ensure_transcript(&sid);
@@ -553,20 +601,20 @@ fn make_fixture_session(host: &mut dyn ProjectsHost, project_id: &str, directory
     let selection = host.default_selection();
     let now = host.now_ms();
     SessionInfo {
-        id: format!("ses_fxopen{opened:04}aaaaaaaaaaaaaa"),
+        id: SharedStr::from(format!("ses_fxopen{opened:04}aaaaaaaaaaaaaa")),
         parent: None,
-        project: project_id.to_owned(),
-        title: String::new(),
-        directory: directory.to_owned(),
+        project: intern_project(project_id),
+        title: Box::default(),
+        directory: intern_directory(directory),
         updated: now,
-        model: selection.model,
+        model: intern_model_opt(selection.model),
         cost: 0.0,
-        idle: None,
-        viewed: Some(now),
-        agent: selection.agent,
+        idle: OptTimestamp::NONE,
+        viewed: OptTimestamp::some(now),
+        agent: intern_agent_opt(&selection.agent),
         created: now,
-        outcome: None,
-        revert: None,
+        outcome: SessionOutcome::None,
+        cold: None,
         ..Default::default()
     }
 }

@@ -10,6 +10,7 @@ extern crate ureq_web as ureq;
 mod cjk;
 mod compositor;
 pub mod engine;
+pub mod gpu_lane;
 pub mod pages;
 pub mod registry;
 pub mod sheet;
@@ -20,14 +21,18 @@ use std::sync::Mutex;
 
 pub use compositor::OfficeCompositor;
 pub use office_protocol::Kind;
-pub use registry::{Bitmap, SheetFrame};
+pub use registry::{Bitmap, BitmapPixels, SheetFrame};
 
 /// Maximum Office document size the sidecar protocol accepts (`256 MiB`, matching official
 /// `packages/app/src/workspaces/files/artifact.ts` `MAX_MEDIA_BYTES`).
 pub const MAX_BYTES: usize = office_protocol::MAX_BIN_BYTES;
 
 /// Host hooks the Office viewer needs from its embedding Rune app.
-pub trait OfficeHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {}
+pub trait OfficeHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
+    /// Checks for desktop app updates (for example, when the published office engine requires a
+    /// newer desktop build).
+    fn check_for_updates(&mut self) {}
+}
 
 /// Process-wide configuration set by the host app at startup.
 #[derive(Clone, Copy)]
@@ -85,6 +90,18 @@ pub(crate) fn wall_ms() -> i64 {
 /// Shuts down the office-engine sidecar cleanly when the app quits.
 pub fn quit() {
     engine::quit();
+}
+
+/// Evicts off-page bitmaps (RGBA8 host buffers and imported GPU textures) from all open Office
+/// documents while keeping each document's active page instant; returns total bytes released.
+pub fn on_rest() -> usize {
+    registry::on_rest()
+}
+
+/// Returns approximate CPU heap bytes retained by open Office documents: `(doc_bytes, rgba_bitmap_bytes)`.
+/// GPU-imported shared frames contribute `0` to `rgba_bitmap_bytes`.
+pub fn memory_bytes() -> (usize, usize) {
+    registry::memory_bytes()
 }
 
 /// Takes the sidecar's and CJK font fetch's news, and runs any grid UI effects; true when a view

@@ -12,6 +12,7 @@ pub use width_hold::{MouseClose, StripScroll, StripWidthHold, WidthHoldEvent, re
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::closing;
@@ -24,8 +25,8 @@ use crate::{Launch, PanelLauncherDesc, PanelRegistration, PanelTabDesc, SessionP
 pub use actions::{
     adopt_child_strip, begin_keeping_keyboard, close_side_tab, dismiss_side_new_tab, end_keeping_keyboard, finish_show_pane_tab,
     hide_side_tab, keeping_keyboard, move_side_tab, open_side_new_tab, open_side_tab, open_side_tab_for_session,
-    promote_preview_tab, reopen_closed_side_tab, routed_unlisted, select_side_tab, show_pane_tab, show_side_tab, sync_empty_side,
-    toggle_bottom_region, toggle_side_region,
+    press_side_toggle, promote_preview_tab, reopen_closed_side_tab, routed_unlisted, select_side_tab, show_pane_tab, show_side_tab,
+    sync_empty_side, toggle_bottom_region, toggle_side_region,
 };
 pub use resolve::resolve_side_region;
 
@@ -335,7 +336,24 @@ impl BackgroundOpen {
 
 pub(crate) type ResolvedCache = (u64, rune::Reads, Option<Rc<ResolvedRegion>>);
 
+static NEXT_WINDOW_ID: AtomicU32 = AtomicU32::new(1);
+
+fn alloc_window_id() -> u32 {
+    loop {
+        let cur = NEXT_WINDOW_ID.load(Ordering::Relaxed);
+        let next = cur.wrapping_add(1).max(1);
+        if NEXT_WINDOW_ID
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur.max(1);
+        }
+    }
+}
+
 pub struct SideState {
+    /// Stable non-zero per-window slot identity used by retained presentation layers.
+    pub(crate) window_id: u32,
     /// The chat/side divider's gesture, over the chat panel's width.
     pub chat_resize: Resize,
     /// The split divider's gesture, over the lower pane's height.
@@ -343,6 +361,9 @@ pub struct SideState {
     /// The bottom dock's top edge's gesture, over its height.
     pub bottom_resize: Resize,
     pub(crate) resize_only: crate::resize::ResizeOnlyTrack,
+    pub(crate) live_drag: crate::resize::LiveDragSizes,
+    /// Per-window `Live<f32>` layout handles bound during active resize drags.
+    pub live_size: crate::resize::PanelLiveSizes,
     /// The open, empty side region that already opened its New tab.
     pub empty_span: EmptySpan,
     /// The window's width at the last layout, for sizes estimated outside the view.
@@ -350,7 +371,7 @@ pub struct SideState {
     /// Whether the left sidebar's flight is moving the side region's edge, so its contents glide
     /// with the edge rather than land at once.
     pub edge_flight: EdgeFlight,
-    /// Whether a pane opened during this frame's poll, which flies past the poll's later systems.
+    /// Whether a pane opened or closed since the last view commit, so same-frame poll passes keep it flying.
     pub pane_flight: Cell<flight::PaneFlight>,
     /// A tab dragged between panes.
     pub pane_drag: PaneDrag,
@@ -372,6 +393,16 @@ pub struct SideState {
     /// Chrome-style mouse-close tab width holds per pane (`tab-strip-widths.ts`, `opencode#66887`).
     pub width_holds: [StripWidthHold; 3],
     pub(crate) tabbar_drag_w: [Cell<Option<f32>>; 3],
+    pub body_drag_w: Cell<Option<f32>>,
+    pub(crate) split_drag_h: Cell<Option<f32>>,
+    pub(crate) col_drag_h: Cell<Option<f32>>,
+    /// Last idle `side-column` height plus `bottom_reserve`, so bottom-dock drags compute the
+    /// exact proportional split height live without registering a raw `layout_with` read.
+    pub(crate) col_base_h: Cell<Option<f32>>,
+    pub(crate) side_handle_anchor_x: Cell<Option<f32>>,
+    pub(crate) split_handle_anchor_h: Cell<Option<f32>>,
+    pub bottom_drag_w: Cell<Option<f32>>,
+    pub(crate) bottom_drag_h: Cell<Option<f32>>,
     /// One side panel open state shared across sessions while `sharedSidePanel` is on (#64950).
     pub shared_open: Option<bool>,
     /// Sessions that mounted the side region while `shared_open` was true (transient, for smooth close).
@@ -391,11 +422,21 @@ pub struct SideState {
     pub(crate) tabs_stamp: Cell<Option<u64>>,
 }
 
+impl SideState {
+    /// Whether the last resolved strip for `sid` contains a visible (including pinned) tab in `pane`.
+    pub fn cached_pane_has_tab(&self, sid: &str, pane: SessionPane) -> bool {
+        self.resolved.borrow().as_ref().and_then(|(_, _, r)| r.as_ref()).is_some_and(|r| {
+            r.session_id == sid && r.strip.iter().any(|e| e.pane == pane && !e.tab.hidden)
+        })
+    }
+}
+
 impl Default for SideState {
     fn default() -> Self {
         Self {
+            window_id: alloc_window_id(),
             chat_resize: Default::default(), split_resize: Default::default(),
-            bottom_resize: Default::default(), resize_only: Default::default(),
+            bottom_resize: Default::default(), resize_only: Default::default(), live_drag: Default::default(), live_size: Default::default(),
             empty_span: EmptySpan::Outside,
             laid_w: Cell::new(1280.0),
             edge_flight: EdgeFlight::Idle,
@@ -408,7 +449,7 @@ impl Default for SideState {
             closing: Default::default(),
             menu: SideMenu::Closed,
             strips: Rc::default(),
-            width_holds: Default::default(), tabbar_drag_w: Default::default(),
+            width_holds: Default::default(), tabbar_drag_w: Default::default(), body_drag_w: Cell::new(None), split_drag_h: Cell::new(None), col_drag_h: Cell::new(None), col_base_h: Cell::new(None), side_handle_anchor_x: Cell::new(None), split_handle_anchor_h: Cell::new(None), bottom_drag_w: Cell::new(None), bottom_drag_h: Cell::new(None),
             resolved: Default::default(),
             resolved_gen: Cell::new(0),
             tabs_stamp: Cell::new(None),

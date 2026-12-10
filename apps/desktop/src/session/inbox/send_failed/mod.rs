@@ -148,6 +148,10 @@ impl SendFailedHost for App {
         self.kernel.slots.get_mut(&crate::quote::QUOTE).push(quote);
     }
 
+    fn restore_composer_secrets(&mut self, secrets: Vec<opencode_kit::model::AttachedSecret>) {
+        crate::session::composer::secrets::restore(self, secrets);
+    }
+
     fn retain_echoes_without(&mut self, id: &str) {
         self.composer_ext.attach.echoes.retain(|e| e.1 != id);
     }
@@ -159,7 +163,7 @@ impl SendFailedHost for App {
     fn restore_inactive_draft(&mut self, session: &str, entry: Entry, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<PromptComment>) {
         if self.capture_draft(session).is_empty() {
             let caret = entry.text.len();
-            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, paths, quotes });
+            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, paths, context: Vec::new(), quotes });
         }
     }
 
@@ -206,7 +210,11 @@ impl App {
     }
 
     pub(crate) fn poll_sends(&mut self) -> bool {
-        poll_sends(self)
+        let changed = poll_sends(self);
+        if changed {
+            crate::windows::peer::touch(self);
+        }
+        changed
     }
 
     pub fn judge_sends_by_page(&mut self, session: &str, messages: &[Message]) -> bool {
@@ -246,7 +254,11 @@ impl App {
     }
 
     pub(crate) fn tick_outbox(&mut self, tx: &mut Tx) -> bool {
-        tick_outbox(self, tx)
+        let changed = tick_outbox(self, tx);
+        if changed {
+            crate::windows::peer::touch(self);
+        }
+        changed
     }
 
     pub(crate) fn pump_outbox(&mut self) -> bool {

@@ -4,8 +4,9 @@
 //! editor's `Changed`, an editor's `FocusChanged`, and `Browser.Changed`. Each poll compares what a signal follows with what it last saw and fires on a
 //! change; a plugin that made none of them costs one map lookup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use rune_psychoscript::Data;
 
@@ -24,7 +25,8 @@ fn hash(v: impl Hash) -> u64 {
 #[derive(Default)]
 pub(crate) struct CachedSessionSweep {
     inputs: Option<SessionInputs>,
-    rows: Vec<(String, u64)>,
+    rows: Vec<(Arc<str>, u64)>,
+    unique_ids: bool,
     list_hash: u64,
 }
 
@@ -32,7 +34,21 @@ impl CachedSessionSweep {
     pub(crate) fn clear(&mut self) {
         self.inputs = None;
         self.rows.clear();
+        self.unique_ids = false;
         self.list_hash = 0;
+    }
+
+    pub(crate) fn estimated_bytes(&self, seen_bytes: &mut HashSet<usize>) -> usize {
+        self.rows.iter().fold(
+            self.rows.capacity().saturating_mul(size_of::<(Arc<str>, u64)>()),
+            |acc, (id, _)| {
+                if !id.is_empty() && seen_bytes.insert(Arc::as_ptr(id).cast::<()>() as usize) {
+                    acc.saturating_add(id.len())
+                } else {
+                    acc
+                }
+            },
+        )
     }
 }
 
@@ -460,7 +476,7 @@ pub(super) fn sessions_dep_hash(app: &App) -> u64 {
     ensure_sweep(&mut slot, app, &inputs).list_hash
 }
 
-fn with_session_sweep<R>(app: &App, inputs: &SessionInputs, f: impl FnOnce(&[(String, u64)]) -> R) -> R {
+fn with_session_sweep<R>(app: &App, inputs: &SessionInputs, f: impl FnOnce(&[(Arc<str>, u64)]) -> R) -> R {
     let mut slot = rune::Tracked::untracked(&app.plugins).session_sweep.borrow_mut();
     let sweep = ensure_sweep(&mut slot, app, inputs);
     f(&sweep.rows)
@@ -473,6 +489,44 @@ fn ensure_sweep<'s, 'a>(
 ) -> &'s CachedSessionSweep {
     if slot.inputs.as_ref() == Some(inputs) {
         return slot;
+    }
+    let sessions_untracked = rune::Tracked::untracked(&app.sessions);
+    if let Some(prev) = slot.inputs.as_ref()
+        && prev.server == inputs.server
+        && prev.shared == inputs.shared
+        && prev.sandboxes_ver == inputs.sandboxes_ver
+        && prev.transcript.0 == inputs.transcript.0
+        && slot.unique_ids
+        && slot.rows.len() == sessions_untracked.len()
+        && let Some(ids) = app.transcript_edits.edited_sessions(inputs.transcript.0, prev.transcript.1, inputs.transcript.1)
+    {
+        let mut ok = true;
+        let mut any_changed = false;
+        for id in ids {
+            match app.session_index(id) {
+                Some(idx) if slot.rows.get(idx).is_some_and(|(rid, _)| &**rid == id) => {
+                    let next_v = super::session::session_version_for(app, &sessions_untracked[idx], app.subtree_running(id));
+                    if slot.rows[idx].1 != next_v {
+                        slot.rows[idx].1 = next_v;
+                        any_changed = true;
+                    }
+                }
+                Some(_) => { ok = false; break; }
+                None if sessions_untracked.iter().any(|s| s.id == id) => { ok = false; break; }
+                None => {}
+            }
+        }
+        if ok {
+            if any_changed {
+                let mut h = std::hash::DefaultHasher::new();
+                for (_, v) in &slot.rows {
+                    v.hash(&mut h);
+                }
+                slot.list_hash = h.finish();
+            }
+            slot.inputs = Some(inputs.clone());
+            return slot;
+        }
     }
     let running: std::collections::HashSet<&'a str> = running_ancestors(app);
     let proj_by_id: std::collections::HashMap<&'a str, &'a opencode_kit::model::Project> =
@@ -517,7 +571,7 @@ fn ensure_sweep<'s, 'a>(
             "waiting-question"
         } else if busy {
             "busy"
-        } else if failed || s.outcome.as_deref() == Some("failed") {
+        } else if failed || s.outcome_str() == Some("failed") {
             "error"
         } else {
             "idle"
@@ -527,9 +581,12 @@ fn ensure_sweep<'s, 'a>(
     };
     let mut h = std::hash::DefaultHasher::new();
     if slot.rows.len() == app.sessions.len()
-        && slot.rows.iter().zip(app.sessions.iter()).all(|((id, _), s)| id == &s.id)
+        && slot.rows.iter().zip(app.sessions.iter()).all(|((id, _), s)| &**id == s.id.as_str())
     {
-        for ((_, v), s) in slot.rows.iter_mut().zip(app.sessions.iter()) {
+        for ((id, v), s) in slot.rows.iter_mut().zip(app.sessions.iter()) {
+            if !Arc::ptr_eq(id, s.id.as_arc()) {
+                *id = s.id.clone_arc();
+            }
             let next_v = compute(s, &mut dir_cache);
             next_v.hash(&mut h);
             *v = next_v;
@@ -537,11 +594,15 @@ fn ensure_sweep<'s, 'a>(
     } else {
         slot.rows.clear();
         slot.rows.reserve(app.sessions.len());
+        let mut seen_ids = std::collections::HashSet::with_capacity(app.sessions.len());
+        let mut unique = true;
         for s in app.sessions.iter() {
+            unique &= seen_ids.insert(s.id.as_str());
             let v = compute(s, &mut dir_cache);
             v.hash(&mut h);
-            slot.rows.push((s.id.clone(), v));
+            slot.rows.push((s.id.clone_arc(), v));
         }
+        slot.unique_ids = unique;
     }
     slot.inputs = Some(inputs.clone());
     slot.list_hash = h.finish();
@@ -592,13 +653,13 @@ pub fn baseline(app: &App, half: &crate::plugin_host::Half, name: &str) {
 /// A session as `Data`, the record `Sessions:Get` returns.
 pub fn session_data(app: &App, id: &str) -> Data {
     let Some(info) = app.session(id) else { return Data::Nil };
-    let busy = app.subtree_running(&info.id);
-    let t = rune::Tracked::untracked(&app.transcripts).get(&info.id);
+    let busy = app.subtree_running(info.id.as_str());
+    let t = rune::Tracked::untracked(&app.transcripts).get(info.id.as_str());
     let status = super::session::session_status_for(app, info, busy, super::session::has_assistant_failure(t));
     map([
-        ("id", Data::String(info.id.clone())),
+        ("id", Data::String(info.id.to_string())),
         ("directory", Data::String(info.directory.clone())),
-        ("title", Data::String(info.title.clone())),
+        ("title", Data::String(info.title.to_string())),
         ("busy", Data::Bool(busy)),
         ("status", Data::String(status.to_owned())),
         ("version", Data::Integer((session_version(app, id) >> 11) as i64)),

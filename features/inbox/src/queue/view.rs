@@ -56,7 +56,22 @@ pub struct Row {
     pub preview: Option<Preview>,
     pub quotes: usize,
     pub files: usize,
+    pub comments: usize,
     pub pending: bool,
+}
+
+impl Row {
+    /// Timeline destination key when this queued row promotes to a pending/delivered steer:
+    /// attachment-only rows (with zero comments of any kind, including `PromptComment::File`)
+    /// mount `ui-{id}/attachments` without a `u-{id}/bubble` text bubble (`span.rs`).
+    pub fn steer_target_key(&self) -> String {
+        let has_comments = self.comments > 0 || !model::user_comments(&self.id).is_empty();
+        if self.text.is_empty() && self.preview.is_none() && self.quotes == 0 && !has_comments && self.files > 0 {
+            format!("ui-{}/attachments", self.id)
+        } else {
+            format!("u-{}/bubble", self.id)
+        }
+    }
 }
 
 type QueueRow = Row;
@@ -68,11 +83,20 @@ pub struct RowLabel {
     pub preview: Option<Preview>,
     pub quotes: usize,
     pub files: usize,
+    pub comments: usize,
 }
 
 impl RowLabel {
     pub fn into_row(self, id: String, pending: bool) -> Row {
-        Row { id, text: self.text, preview: self.preview, quotes: self.quotes, files: self.files, pending }
+        Row {
+            id,
+            text: self.text,
+            preview: self.preview,
+            quotes: self.quotes,
+            files: self.files,
+            comments: self.comments,
+            pending,
+        }
     }
 }
 
@@ -82,14 +106,14 @@ fn collapse_ws(s: &str) -> String {
 
 /// What a pending steer's bubble says: its words, or its quote/attachment count when it has none.
 pub fn pending_label(item: &InboxItem) -> String {
-    let files = model::user_files(&item.id).len().max(item.files.len());
+    if !item.text.trim().is_empty() {
+        return item.text.clone();
+    }
+    let files = item.files.len() + opencode_kit::mention::user_path_attachments(&item.id).len();
     let quotes = model::user_comments(&item.id)
         .iter()
         .filter(|c| matches!(c, PromptComment::Quote(_) | PromptComment::Note(_)))
         .count();
-    if !item.text.trim().is_empty() {
-        return item.text.clone();
-    }
     format_counts(false, quotes, files)
 }
 
@@ -105,12 +129,8 @@ pub(crate) fn row_label(item: &InboxItem) -> RowLabel {
         .collect();
     let preview = if text.is_empty() { queue_preview(&quotes) } else { None };
     let extra_quotes = quotes.len().saturating_sub(usize::from(preview.is_some()));
-    let files = model::inbox_payload(&item.id)
-        .map(|p| model::parse_user_attachments(&p["files"]).len())
-        .unwrap_or(0);
-    let files = files.max(model::user_files(&item.id).len()).max(item.files.len())
-        + opencode_kit::mention::user_path_attachments(&item.id).len();
-    RowLabel { text, preview, quotes: extra_quotes, files }
+    let files = item.files.len() + opencode_kit::mention::user_path_attachments(&item.id).len();
+    RowLabel { text, preview, quotes: extra_quotes, files, comments: comments.len() }
 }
 
 fn queue_preview(comments: &[&PromptComment]) -> Option<Preview> {
@@ -289,6 +309,33 @@ pub fn panel<H: QueueHost + 'static>(host: &H, p: &Pal, session: &str, busy: boo
     shell.role("list").label_static(opencode_i18n::t!("rune.queue.label")).mb(-TUCK).child(tray.child(list))
 }
 
+/// Like [`alternate_hint`], but evaluates the two width thresholds inside
+/// `rune::memo::layout_with(room_key, ...)` so dragging a pane divider only invalidates the
+/// enclosing `composer-dock` region when the hint switches between hidden, word-only, and
+/// word+keycaps (at most twice across the entire drag, zero `settle_layout_reads` Pass 2 churn).
+pub fn alternate_hint_for_room<H: QueueHost + 'static>(p: &Pal, room_key: &str, sm: bool, steer: bool, has_queue: bool) -> Option<El> {
+    let word = if steer { opencode_i18n::t!("ui.promptInput.steer") } else { opencode_i18n::t!("ui.promptInput.queue") };
+    let labels = Bind::SubmitAlternate.keycaps();
+    let keys = if labels.is_empty() { 0.0 } else { 6.0 + keycap::chord_width(&labels, KeycapSize::Sm) };
+    let width = rune::text::measure(word, &[], UI_MED, None).0 + 12.0 + 10.0;
+    let tier = rune::memo::layout_with(room_key, move |r| {
+        if r[2] < width {
+            0u8
+        } else if sm && r[2] >= width + keys {
+            2u8
+        } else {
+            1u8
+        }
+    })
+    .unwrap_or(if sm { 2 } else { 1 });
+    let shown_labels = match tier {
+        0 => return None,
+        2 => labels,
+        _ => Vec::new(),
+    };
+    Some(alternate_hint_el::<H>(p, word, shown_labels, steer, has_queue))
+}
+
 /// "Queue ⌘⏎" (or "Steer ⌘⏎") beside the submit button while a turn runs and the composer holds
 /// a prompt: submits with the delivery Enter doesn't use. The keys show only in a window at least
 /// 640 wide (`sm`; `hidden sm:block`, `editor.tsx:1456-1458`). It sits in the toolbar's free
@@ -299,6 +346,10 @@ pub fn panel<H: QueueHost + 'static>(host: &H, p: &Pal, session: &str, busy: boo
 /// alternate shortcut and `Alt+Enter` "Queue first" (`editor.tsx:1471-1495`, `#63109`).
 pub fn alternate_hint<H: QueueHost + 'static>(p: &Pal, room: f32, sm: bool, steer: bool, has_queue: bool) -> Option<El> {
     let (word, labels) = alternate_hint_spec(room, sm, steer)?;
+    Some(alternate_hint_el::<H>(p, word, labels, steer, has_queue))
+}
+
+fn alternate_hint_el<H: QueueHost + 'static>(p: &Pal, word: &'static str, labels: Vec<String>, steer: bool, has_queue: bool) -> El {
     let hint = row()
         .key("alternate-delivery")
         .role("button")
@@ -314,11 +365,11 @@ pub fn alternate_hint<H: QueueHost + 'static>(p: &Pal, room: f32, sm: bool, stee
         .hover(p.hover)
         .press(p.pressed)
         .transition(rune::Transition::opacity())
-        .on_press_tx(|s: &mut H, tx: &mut Tx| on_alternate_press(s, tx))
+        .on_press(|s: &mut H, tx: &mut Tx| on_alternate_press(s, tx))
         .child(text(word).font(UI_MED).color(p.faint))
         .children((!labels.is_empty()).then(|| keycap::chord(p, &labels, KeycapSize::Sm, KeycapTone::Row)));
     // `inactive={delivery !== "steer" && !view.submit.queue?.count()}` (`editor.tsx:1474`).
-    let hint = if has_queue {
+    if has_queue {
         hint.help(word)
             .help_keys(Bind::SubmitAlternate.keycaps())
             .help_row(opencode_i18n::t!("session.queue.first"))
@@ -328,8 +379,7 @@ pub fn alternate_hint<H: QueueHost + 'static>(p: &Pal, room: f32, sm: bool, stee
         hint.help(opencode_i18n::t!("ui.promptInput.steerHint")).help_above()
     } else {
         hint
-    };
-    Some(hint)
+    }
 }
 
 fn alternate_hint_spec(room: f32, sm: bool, steer: bool) -> Option<(&'static str, Vec<String>)> {
@@ -476,15 +526,17 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
     let busy = st.busy;
     let counts = counts_label(r);
     let label = row_a11y_label(r, &counts);
-    let (ss, is, from) = (session.to_owned(), r.id.clone(), st.key.clone());
+    let (ss, is, from, target) = (session.to_owned(), r.id.clone(), st.key.clone(), r.steer_target_key());
     let (su, iu) = (session.to_owned(), r.id.clone());
     let (sr, ir) = (session.to_owned(), r.id.clone());
     let (se, ie) = (session.to_owned(), r.id.clone());
-    // A lifted row takes no hover: dnd-kit turns off the pointer for what it drags.
-    let shown = match (r.pending || st.parked || st.editing, st.lifted) {
+    // A lifted row takes no hover: dnd-kit turns off the pointer for what it drags. Keeping
+    // `shown` independent of `r.pending` keeps both `edit` and `full/words` stably mounted and at
+    // consistent hover opacity when `QueueReply::Finished` clears `r.pending` mid-flight (`actions`
+    // renders its 14 pt pending loader unconditionally below).
+    let shown = match (st.parked || st.editing || opencode_ui::style::hover_none(), st.lifted) {
         (true, _) => Shown::Always,
         (false, true) => Shown::Never,
-        (false, false) if opencode_ui::style::hover_none() => Shown::Always,
         (false, false) => Shown::OnHover,
     };
     let reveal = |e: El| match shown {
@@ -507,19 +559,8 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
         .radius(4.0)
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| {
-            // Smooth timeline flies the row into its bubble from the key it shows under, its
-            // prompt's as first queued (`row_key`), so a row edited since still launches.
-            if s.queue_flights(&ss) {
-                tx.motion(opencode_ui::roll::SLIDE);
-                tx.follow_edge();
-                tx.unclipped_flights();
-                if let Some(gate) = s.pending_launch_gate(&is) {
-                    tx.launch_gated(from.clone(), format!("u-{is}/bubble"), gate);
-                } else {
-                    tx.launch(from.clone(), format!("u-{is}/bubble"));
-                }
-            }
+        .on_press(move |s: &mut H, tx: &mut Tx| {
+            launch_row_steer(s, &ss, &from, &is, &target, tx);
             super::steer_queued(s, &ss, &is);
         })
         .child(icon(&ic::ARROW_UP, 16.0).color(p.icon_muted))
@@ -538,7 +579,8 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
         dim,
         &counts,
         row()
-            .key("edit")
+            .key(if st.editing { "edit-open" } else { "edit" })
+            .transition(rune::Transition::none())
             .role("button")
             .label(label)
             .self_start()
@@ -546,7 +588,7 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
             .min_w(0.0)
             // `rounded-sm`: the app's `--radius-sm` is 0.25rem.
             .radius(4.0)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| on_edit_press(s, &se, &ie, tx)),
+            .on_press(move |s: &mut H, tx: &mut Tx| on_edit_press(s, &se, &ie, tx)),
     )
     .child(marker(format!("edit-{}", st.index)));
     // `queue-panel.tsx:228-230`: `cursor-progress` while the message is being sent, `cursor-text`
@@ -563,15 +605,32 @@ fn queue_row<H: QueueHost + 'static>(p: &Pal, session: &str, r: &QueueRow, ids: 
     // takes no input and says nothing to a screen reader, and gives way to the real words (bound
     // by the actions) on the same hover track that shows the actions.
     let full = (shown != Shown::Always).then(|| {
-        let words = words_body(p, r, dim, &counts, row().self_start().shrink().min_w(0.0));
-        let full = row().key("full").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pl(2.0).pr(4.0).gap(8.0).center_y().inert().a11y_hidden().child(el().w(HANDLE_W)).child(line(p, r, &counts, words));
+        let words = words_body(
+            p,
+            r,
+            dim,
+            &counts,
+            row().key("words").transition(rune::Transition::none()).self_start().shrink().min_w(0.0),
+        );
+        let full = row()
+            .key("full")
+            .transition(rune::Transition::none())
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pl(2.0)
+            .pr(if r.pending { 22.0 } else { 4.0 })
+            .gap(8.0)
+            .center_y()
+            .inert()
+            .a11y_hidden()
+            .child(el().w(HANDLE_W))
+            .child(line(p, r, &counts, words));
         if shown == Shown::OnHover { full.group_opacity(1.0, 0.0) } else { full }
     });
     let words = reveal(line(p, r, &counts, words));
     let left = row().grow(1.0).shrink().min_w(0.0).gap(8.0).center_y().child(handle::<H>(p, session, &r.id, ids, st.index, st.changing || r.pending)).child(words);
     let actions = if r.pending {
         // `Loader class="size-3.5 text-v2-text-text-faint"` (`queue-panel.tsx`).
-        row().key("actions").gap(4.0).center_y().child(rune_kit::Loader::new().size(14.0).color(p.faint).build(opencode_ui::palette::kit(p)))
+        row().key("actions").gap(4.0).center_y().child(rune_kit::Loader::new().size(14.0).color(p.faint).build(&opencode_ui::palette::kit(p)))
     } else {
         let mut actions = reveal(row().key("actions").gap(4.0).center_y());
         if !st.editing {
@@ -617,6 +676,33 @@ fn line(p: &Pal, r: &QueueRow, counts: &str, words: El) -> El {
         line.child(text(counts.to_owned()).font(UI).color(p.muted))
     } else {
         line
+    }
+}
+
+/// Launches a queued strip row's flight into its promoted timeline steer target (or snaps via
+/// `tx.instant()` when smooth flights are off, Reduce Motion is on, or the timeline is detached).
+pub fn launch_row_steer(
+    host: &dyn QueueHost,
+    session: &str,
+    from: &str,
+    id: &str,
+    target: &str,
+    tx: &mut Tx,
+) {
+    // Smooth timeline flies the row into its bubble from the key it shows under, its prompt's as
+    // first queued (`row_key`), so a row edited since still launches.
+    if host.queue_flights(session) {
+        tx.animated();
+        tx.motion(opencode_ui::roll::SLIDE);
+        tx.follow_edge();
+        tx.unclipped_flights();
+        if let Some(gate) = host.pending_launch_gate(id) {
+            tx.launch_gated(from.to_owned(), target.to_owned(), gate);
+        } else {
+            tx.launch(from.to_owned(), target.to_owned());
+        }
+    } else {
+        tx.instant();
     }
 }
 

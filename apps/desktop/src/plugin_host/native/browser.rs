@@ -16,10 +16,14 @@ use rune::time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use browser_pane::EngineStatus;
 #[cfg(not(target_arch = "wasm32"))]
+use opencode_plugin_runtime::bindings::{Encoded, HostHandle, services::browser as binding};
+#[cfg(not(target_arch = "wasm32"))]
 use opencode_plugin_runtime::js::{
-    Completer, Data, DirectArgs, HostCtx, JsError, JsResult, Val, arg_decode, arg_opt_f64,
-    arg_opt_str, arg_str, arg_str_vec, arg_val, data_to_val, json_to_data, map, method,
+    Completer, Data, DirectArgs, HostCtx, JsError, JsResult, Val, arg_decode, data_to_val,
+    json_to_data, map, method,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use opencode_plugin_spec as spec;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::{El, Ime, Tx, col};
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,7 +58,7 @@ pub use web::{build, engine_state_hash, has_pages, ime, pages, version, view};
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::cx::{self, Dep};
 #[cfg(not(target_arch = "wasm32"))]
-use super::super::services::{lazy_signals, with_app};
+use super::super::services::{lazy_signals, spec_half, with_app};
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::vm::Vmx;
 #[cfg(not(target_arch = "wasm32"))]
@@ -70,7 +74,7 @@ const DEVTOOLS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `Browser.Prepare`: how long the engine it starts waits for a page by default, and at most.
 #[cfg(not(target_arch = "wasm32"))]
-const PREPARE_HOLD_S: f64 = 5.0;
+const PREPARE_HOLD_DEFAULT: Duration = Duration::from_secs(5);
 #[cfg(not(target_arch = "wasm32"))]
 const PREPARE_HOLD_MAX_S: f64 = 60.0;
 
@@ -85,11 +89,18 @@ return (function(raw, svc) {
 });
 "#;
 
-/// The `Browser` service.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    method(ctx, obj, "Tabs", |ctx, args| {
-        let sid = arg_opt_str(ctx, args, 0)?;
+struct BrowserServiceHost {
+    plugin: Rc<str>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl binding::Service for BrowserServiceHost {
+    fn tabs(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        sid: Option<String>,
+    ) -> JsResult<Encoded<Vec<HostHandle<spec::BrowserTab>>>> {
         cx::read(Dep::Browser);
         let scope = scope::TabScope::capture(ctx);
         let ids: Vec<u64> = with_app("Browser.Tabs", |app| {
@@ -127,12 +138,11 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         })?;
         let mut tabs = Vec::with_capacity(ids.len());
         for id in ids {
-            tabs.push(tab(ctx, id)?);
+            tabs.push(HostHandle::new(tab(ctx, id)?));
         }
-        Ok(ctx.new_array_from(&tabs))
-    });
-    method(ctx, obj, "Get", |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
+        Ok(tabs.into())
+    }
+    fn get(&self, ctx: &mut HostCtx<'_>, id: String) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);
         let scope = scope::TabScope::capture(ctx);
         let found = with_app("Browser.Get", |app| {
@@ -142,49 +152,41 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                     && scope.check_tab(app, id, false).is_ok()
             }))
         })?;
-        match found {
-            Some(id) => tab(ctx, id),
-            None => Ok(Val::NULL),
-        }
-    });
-    method(ctx, obj, "List", |ctx, args| {
-        let _sid = arg_str(ctx, args, 0)?;
-        let open = if arg_val(args, 1).is_nullish() {
-            Vec::new()
-        } else {
-            arg_str_vec(ctx, args, 1)?
-        };
+        found.map(|id| tab(ctx, id).map(HostHandle::new)).transpose()
+    }
+    fn list(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        _sid: String,
+        open: Option<Vec<String>>,
+    ) -> JsResult<Encoded<Vec<spec::BrowserTabInfo>>> {
+        let open = open.unwrap_or_default();
         cx::read(Dep::Browser);
         let scope = scope::TabScope::capture(ctx);
-        let rows = with_app("Browser.List", |app| {
+        let rows: Vec<spec::BrowserTabInfo> = with_app("Browser.List", |app| {
             Ok(open
-                .iter()
+                .into_iter()
                 .map(|raw| {
                     let page = raw
                         .parse::<u64>()
                         .ok()
                         .filter(|&id| scope.check_tab(app, id, false).is_ok())
                         .and_then(|id| app.workspace_panes.browser.host.tab(id));
-                    map([
-                        ("id", Data::String(raw.clone())),
-                        (
-                            "url",
-                            Data::String(
-                                page.map(|t| t.url.clone())
-                                    .filter(|u| u != "about:blank")
-                                    .unwrap_or_default(),
-                            ),
-                        ),
-                        ("title", Data::String(page.map(|t| t.title.clone()).unwrap_or_default())),
-                        ("open", Data::Bool(page.is_some())),
-                    ])
+                    spec::BrowserTabInfo {
+                        id: raw,
+                        url: page
+                            .map(|t| t.url.clone())
+                            .filter(|u| u != "about:blank")
+                            .unwrap_or_default(),
+                        title: page.map(|t| t.title.clone()).unwrap_or_default(),
+                        open: page.is_some(),
+                    }
                 })
                 .collect())
         })?;
-        Ok(data_to_val(ctx, &Data::List(rows)))
-    });
-    method(ctx, obj, "Active", |ctx, args| {
-        let sid = arg_str(ctx, args, 0)?;
+        Ok(Encoded::Value(rows))
+    }
+    fn active(&self, ctx: &mut HostCtx<'_>, sid: String) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);
         let scope = scope::TabScope::capture(ctx);
         let found = with_app("Browser.Active", |app| {
@@ -196,13 +198,13 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                     && scope.check_tab(app, id, false).is_ok()
             }))
         })?;
-        match found {
-            Some(id) => tab(ctx, id),
-            None => Ok(Val::NULL),
-        }
-    });
-    method(ctx, obj, "Selected", |ctx, args| {
-        let sid = arg_opt_str(ctx, args, 0)?;
+        found.map(|id| tab(ctx, id).map(HostHandle::new)).transpose()
+    }
+    fn selected(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        sid: Option<String>,
+    ) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);
         let scope = scope::TabScope::capture(ctx);
         let found = with_app("Browser.Selected", |app| {
@@ -230,33 +232,65 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                     && scope.check_tab(app, id, false).is_ok()
             }))
         })?;
-        match found {
-            Some(id) => tab(ctx, id),
-            None => Ok(Val::NULL),
-        }
-    });
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "Focused", move |ctx, _| {
+        found.map(|id| tab(ctx, id).map(HostHandle::new)).transpose()
+    }
+    fn focused(&self, ctx: &mut HostCtx<'_>) -> JsResult<Option<HostHandle<spec::BrowserTab>>> {
         cx::read(Dep::Browser);
         let scope = scope::TabScope::capture(ctx);
         let found = with_app("Browser.Focused", |app| {
-            let field = super::super::editors::plugin_focused(app, &plugin);
+            let field = super::super::editors::plugin_focused(app, &self.plugin);
             Ok(app
                 .focused_browser_pane(field)
                 .and(app.active_browser_tab_id())
                 .filter(|&id| scope.check_tab(app, id, false).is_ok()))
         })?;
-        match found {
-            Some(id) => tab(ctx, id),
-            None => Ok(Val::NULL),
-        }
-    });
-    method(ctx, obj, "Available", |_, _| {
+        found.map(|id| tab(ctx, id).map(HostHandle::new)).transpose()
+    }
+    fn available(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
         cx::read(Dep::Browser);
-        let avail = with_app("Browser.Available", |app| Ok(!app.browser_unsupported()))?;
-        Ok(Val::bool(avail))
-    });
-    method(ctx, obj, "Engine", |ctx, _| {
+        with_app("Browser.Available", |app| Ok(!app.browser_unsupported()))
+    }
+    fn normalize_url(&self, ctx: &mut HostCtx<'_>, url: String, sid: Option<String>) -> JsResult<Encoded<String>> {
+        let scope = scope::TabScope::capture(ctx);
+        with_app("Browser.NormalizeUrl", |app| {
+            scope.check_local_mcp_allowed(app).map_err(JsError::runtime)?;
+            let target = scope.target_session(app, sid.as_deref());
+            let normalized = if !scope.is_builtin_browser {
+                browser_pane::normalize_url(&browser_pane::with_scheme(&url), &[])
+                    .map_err(JsError::runtime)?
+            } else {
+                app.normalize_browser_url_for_session(target.as_deref(), &url, true)
+                    .map_err(JsError::runtime)?
+            };
+            Ok(Encoded::Value(normalized))
+        })
+    }
+    fn prepare(&self, _ctx: &mut HostCtx<'_>, seconds: Option<f64>) -> JsResult<()> {
+        let hold = seconds
+            .filter(|s| s.is_finite())
+            .and_then(|s| Duration::try_from_secs_f64(s.clamp(1.0, PREPARE_HOLD_MAX_S)).ok())
+            .unwrap_or(PREPARE_HOLD_DEFAULT);
+        with_app("Browser.Prepare", |app| {
+            app.later(Box::new(move |s: &mut App, _: &mut Tx| {
+                if !s.use_mock_browser() && !s.browser_unsupported() {
+                    s.workspace_panes.browser.host.prepare(hold);
+                }
+            }));
+            Ok(())
+        })
+    }
+}
+
+/// The `Browser` service.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(
+        ctx,
+        obj,
+        spec_half(vmx.half.kind),
+        Rc::new(BrowserServiceHost { plugin: vmx.half.id.clone() }),
+    )?;
+    method(ctx, obj, binding::KEY_ENGINE.as_str(), |ctx, _| {
         cx::read(Dep::Browser);
         let info = with_app("Browser.Engine", |app| {
             let (state, message) = engine(app);
@@ -282,37 +316,6 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         })?;
         Ok(data_to_val(ctx, &info))
     });
-    method(ctx, obj, "NormalizeUrl", |ctx, args| {
-        let url = arg_str(ctx, args, 0)?;
-        let sid = arg_opt_str(ctx, args, 1)?;
-        let scope = scope::TabScope::capture(ctx);
-        let normalized = with_app("Browser.NormalizeUrl", |app| {
-            scope.check_local_mcp_allowed(app).map_err(JsError::runtime)?;
-            let target = scope.target_session(app, sid.as_deref());
-            if !scope.is_builtin_browser {
-                return browser_pane::normalize_url(&browser_pane::with_scheme(&url), &[])
-                    .map_err(JsError::runtime);
-            }
-            app.normalize_browser_url_for_session(target.as_deref(), &url, true)
-                .map_err(JsError::runtime)
-        })?;
-        Ok(ctx.new_str(&normalized))
-    });
-    method(ctx, obj, "Prepare", |_, args| {
-        let seconds = arg_opt_f64(args, 0)?;
-        let hold = Duration::from_secs_f64(
-            seconds.unwrap_or(PREPARE_HOLD_S).clamp(1.0, PREPARE_HOLD_MAX_S),
-        );
-        with_app("Browser.Prepare", |app| {
-            app.later(Box::new(move |s: &mut App, _: &mut Tx| {
-                if !s.use_mock_browser() && !s.browser_unsupported() {
-                    s.workspace_panes.browser.host.prepare(hold);
-                }
-            }));
-            Ok(())
-        })?;
-        Ok(Val::UNDEFINED)
-    });
     chrome::service_methods(ctx, obj)?;
     history::service_methods(ctx, obj)?;
     session_links::service_methods(ctx, obj)?;
@@ -326,8 +329,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         OPEN_ASYNC_WRAPPER,
         &[raw_open, obj],
     )?;
-    let k_open_async = ctx.key("OpenAsync");
-    ctx.obj_set(obj, k_open_async, open_wrapped);
+    ctx.obj_set(obj, binding::KEY_OPEN_ASYNC, open_wrapped);
     lazy_signals(
         ctx,
         vmx,
@@ -352,10 +354,10 @@ fn open(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer) -> JsResul
             if sid.is_none() && (scope.tool_sid.is_some() || !scope.is_builtin_browser) {
                 return done.complete(Data::Nil);
             }
-            tx.instant();
             let url = if spec.url.trim().is_empty() { "about:blank" } else { spec.url.as_str() };
             let candidate = browser_pane::with_scheme(url);
             let driver = scope.driver(s);
+            let steal_focus = spec.background != Some(true);
             let target_pane = match spec.pane.as_deref() {
                 Some("side") => Some(crate::panels::SessionPane::Side),
                 Some("split") => Some(crate::panels::SessionPane::Split),
@@ -368,38 +370,24 @@ fn open(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer) -> JsResul
                 crate::surfaces::browser::rpc::person_came(s, sid);
             }
             // Third-party plugins may never mint preview/artifact grants (`notes/review-rd281.md` §9).
-            let id = if !scope.is_builtin_browser
-                && !matches!(
-                    s.resolve_preview_target(sid.as_deref(), &candidate, true),
-                    crate::browser::preview::PreviewTarget::NotPreview
-                )
-            {
-                let refused_id = s.open_refused_browser_tab(
-                    sid.as_deref(),
-                    "browser.address.web",
-                    target_pane,
-                    spec.background != Some(true),
-                );
-                if let Some(driver) = driver {
-                    s.workspace_panes.browser.host.set_tab_driver(refused_id, driver);
+            let id = s.show_pane_tab(tx, |s| {
+                if !scope.is_builtin_browser
+                    && !matches!(
+                        s.resolve_preview_target(sid.as_deref(), &candidate, true),
+                        crate::browser::preview::PreviewTarget::NotPreview
+                    )
+                {
+                    let refused_id = s.open_refused_browser_tab(sid.as_deref(), "browser.address.web", target_pane, steal_focus);
+                    if let Some(driver) = driver {
+                        s.workspace_panes.browser.host.set_tab_driver(refused_id, driver);
+                    }
+                    refused_id
+                } else if let Some(driver) = driver {
+                    s.open_new_controlled_browser_tab_for_session(sid.as_deref(), url, target_pane, steal_focus, driver)
+                } else {
+                    s.open_new_browser_tab_for_session(sid.as_deref(), url, target_pane, steal_focus)
                 }
-                refused_id
-            } else if let Some(driver) = driver {
-                s.open_new_controlled_browser_tab_for_session(
-                    sid.as_deref(),
-                    url,
-                    target_pane,
-                    spec.background != Some(true),
-                    driver,
-                )
-            } else {
-                s.open_new_browser_tab_for_session(
-                    sid.as_deref(),
-                    url,
-                    target_pane,
-                    spec.background != Some(true),
-                )
-            };
+            });
             done.complete(Data::String(id.to_string()));
         }));
         Ok(())
@@ -567,7 +555,7 @@ pub fn version(app: &App) -> u64 {
             t.rejected,
         )
             .hash(&mut h);
-        (browser.openers.is_unnamed(t.id), t.cursor as u8).hash(&mut h);
+        (browser.openers.is_unnamed(t.id), t.cursor as u8, browser.host.surface_ime_stamp("browser-surface", t.id)).hash(&mut h);
         t.preview.map(|p| p as u8).hash(&mut h);
         t.prompts.hash_state(&mut h);
         t.find.hash_state(&mut h);
@@ -581,6 +569,7 @@ pub fn version(app: &App) -> u64 {
         .focused_tab_id()
         .filter(|&id| !super::embeds::is_embed_tab(app, id))
         .hash(&mut h);
+    browser.host.popup_ime_stamp().hash(&mut h);
     browser.overlay.hash_state(&mut h);
     {
         let reviews = browser.active_app_reviews.borrow();
@@ -780,8 +769,14 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
 /// IME for the page that has the keyboard.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn ime(app: &mut App, ime: &Ime) -> bool {
-    let Some(id) = app.active_browser_tab_id() else { return false };
-    let blocked = !app.side_open()
+    let focused_id = app
+        .workspace_panes
+        .browser
+        .host
+        .focused_surface_tab_id("browser-surface")
+        .filter(|&id| !super::embeds::is_embed_tab(app, id));
+    let Some(id) = focused_id.or_else(|| app.active_browser_tab_id()) else { return false };
+    let blocked = !(app.side_open() || app.bottom_open())
         || app.composer.focused
         || super::super::field_focused(app)
         || app.browser_overlay_active(id)
@@ -791,5 +786,9 @@ pub fn ime(app: &mut App, ime: &Ime) -> bool {
             .host
             .tab(id)
             .is_some_and(|t| t.prompts.dialog.open().is_some() || t.prompts.auth.active().is_some());
-    !blocked && app.workspace_panes.browser.host.ime(ime)
+    !blocked
+        && rune::Tracked::untracked(&app.workspace_panes.browser)
+            .host
+            .send_tab_ime_needs_dispatch(id, ime)
+        && app.workspace_panes.browser.host.send_tab_ime(id, ime)
 }

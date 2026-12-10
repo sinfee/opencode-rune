@@ -7,9 +7,12 @@
 //! A document's engines keep per-thread state (Word's measurement fonts), so open each document
 //! on a thread of its own and keep it there.
 
+#![forbid(unsafe_code)]
+
 pub mod cjk;
 mod docx;
 pub mod fonts;
+mod media;
 mod pptx;
 mod shared;
 pub mod xlsx;

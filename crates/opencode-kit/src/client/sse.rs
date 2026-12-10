@@ -48,7 +48,7 @@ fn step_stream_heap(state: &mut StreamHeap, event: StreamHeapEvent) -> bool {
 }
 
 /// Drains `opencode-events`'s thread heap when the stream exits, declared before `resp`, `reader`,
-/// `line`, and `accumulator` so those buffers drop before `rune::task::idle()` runs.
+/// `line`, and `accumulator` so those buffers drop before `rune_core::task::idle()` runs.
 #[cfg(not(target_arch = "wasm32"))]
 struct StreamHeapGuard(std::cell::Cell<bool>);
 
@@ -56,13 +56,13 @@ struct StreamHeapGuard(std::cell::Cell<bool>);
 impl Drop for StreamHeapGuard {
     fn drop(&mut self) {
         if self.0.get() {
-            rune::task::idle();
+            rune_core::task::idle();
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use rune::time::Instant;
+use rune_core::time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use ureq::unversioned::transport::Connector;
 use serde_json::Value;
@@ -150,7 +150,8 @@ fn parse_payload(payload: &str) -> Result<Option<Incoming>, WireError> {
         return Ok(None);
     }
     let mut data = v["data"].take();
-    // Compaction and notice events keep `eventID`; execution events use `executionEventID` for sound dedup.
+    // Compaction and notice events keep `eventID`; execution events use `executionEventID` for
+    // sound dedup and `Transcript::apply_idle`.
     if let Some(id) = v["id"].as_str() {
         if ty.starts_with("session.compaction.") || ty == "session.shell.started" || crate::model::is_notice_event(&ty) {
             data["eventID"] = id.into();
@@ -213,7 +214,7 @@ impl HandshakeGate {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct HandshakeConnector {
-    inner: ureq::unversioned::transport::DefaultConnector,
+    inner: net_trust::AgentConnector,
     gate: Arc<Mutex<HandshakeGate>>,
 }
 
@@ -292,9 +293,10 @@ impl Server {
             .http_status_as_error(false)
             .max_redirects(0);
         let built = if http::loopback(&self.base) { config.proxy(None).build() } else { config.build() };
+        let inner = net_trust::connector_for(&built);
         let agent = ureq::Agent::with_parts(
             built,
-            HandshakeConnector { inner: ureq::unversioned::transport::DefaultConnector::default(), gate: Arc::clone(&gate) },
+            HandshakeConnector { inner, gate: Arc::clone(&gate) },
             ureq::unversioned::resolver::DefaultResolver::default(),
         );
         let mut req = agent.get(format!("{}/api/event", self.base)).header("Accept", "text/event-stream");
@@ -326,10 +328,12 @@ impl Server {
             if !matches!(state, StreamState::Open { .. }) && Instant::now() >= handshake_deadline {
                 return Err(down(WireKind::TimedOut));
             }
-            let shrink = line.len() <= 64 * 1024 && line.capacity() > 256 * 1024;
+            const LINE_SHRINK_TRIGGER: usize = 64 * 1024;
+            const LINE_SHRINK_FLOOR: usize = 8 * 1024;
+            let shrink = line.len() <= LINE_SHRINK_FLOOR && line.capacity() > LINE_SHRINK_TRIGGER;
             line.clear();
             if shrink {
-                line.shrink_to(64 * 1024);
+                line.shrink_to(LINE_SHRINK_FLOOR);
                 let _ = step_stream_heap(&mut heap, StreamHeapEvent::Activity(Instant::now()));
                 heap_guard.0.set(true);
             }
@@ -366,8 +370,12 @@ impl Server {
                     if matches!(accumulator, FrameAccumulator::Idle)
                         && step_stream_heap(&mut heap, StreamHeapEvent::Quiet(now))
                     {
+                        if line.capacity() > LINE_SHRINK_FLOOR {
+                            line.clear();
+                            line.shrink_to(LINE_SHRINK_FLOOR);
+                        }
                         heap_guard.0.set(false);
-                        rune::task::idle();
+                        rune_core::task::idle();
                     }
                     continue;
                 }

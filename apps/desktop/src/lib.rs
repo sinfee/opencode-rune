@@ -6,7 +6,7 @@
 /// commits a page only as blocks are carved from it. Every thread that allocates holds such pages
 /// for its size classes, mostly untouched: on Home this is 60-75 MB of commit charge that is never
 /// written (private bytes ~205 MB to ~145 MB, the private working set unchanged).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 #[allow(unsafe_code)]
 fn commit_pages_on_demand() {
     unsafe extern "C" {
@@ -15,27 +15,22 @@ fn commit_pages_on_demand() {
     }
     // Verified against vendor/libmimalloc-sys/c_src/mimalloc/v3/include/mimalloc.h (3.3):
     //   15 = mi_option_purge_delay (line 455; default 1000 ms -> 250 ms for faster OS decommit)
-    //   35 = mi_option_page_reclaim_on_free (line 475; 1 = cross-thread reclaim of abandoned pages)
     //   40 = mi_option_page_commit_on_demand (line 480; 1 = commit pages in 16 KiB steps on demand)
-    //   45 = mi_option_arena_max_object_size (line 485; KiB per v3/src/options.c:188; default 2 GiB
-    //        -> 4096 KiB = 4 MiB = MI_LARGE_PAGE_SIZE, Windows-only): 4 MiB pooled MI_LARGE_PAGE_SIZE
-    //        pages remain in the arena, while singletons whose payload + mi_page_info_size() exceeds
-    //        4 MiB (including exact 4 MiB payloads) go directly to VirtualAlloc and free immediately
-    //        instead of spawning a second 1 GiB arena. Left at default on Linux/macOS where OS
-    //        granularity (4/16 KiB) < 64 KiB alignment climbs `_mi_os_get_aligned_hint` monotonically
-    //        up to 30 TiB and allocates permanent 64 KiB `page-map` submaps (v3/src/page-map.c:321-355);
-    //        Windows has 64 KiB granularity (NULL hint), so freed OS mappings reuse VA cleanly.
+    // Leave `mi_option_arena_max_object_size` (45, line 485) at its default on Linux where OS
+    // granularity (4/16 KiB) < 64 KiB alignment climbs `_mi_os_get_aligned_hint` monotonically up
+    // to 30 TiB and allocates permanent 64 KiB `page-map` submaps (v3/src/page-map.c:321-355).
+    // Leave `mi_option_page_reclaim_on_free` (35, line 475) at its upstream default of 0: empty
+    // abandoned pages are still freed unconditionally in `v3/src/free.c:382`, while setting it to 1
+    // eagerly pulls up to 32 partially-live foreign worker pages per small/medium size class into the
+    // freeing UI thread's active queue (`v3/src/free.c:334-352`), spraying long-lived UI objects across
+    // them (+42.2 MB rest / +50.5 MB active Private WS in cross-thread churn A/B, +13% alloc time).
     // `mi_option_arena_purge_mult` (line 464) already defaults to 1 in v3/src/options.c:149.
     // Guarded on mimalloc 3.3 so a later version with renumbered options is never misconfigured.
     // SAFETY: plain calls into the linked mimalloc before worker threads spin up.
     unsafe {
         if mi_version() / 100 == 303 {
             mi_option_set(15, 250);
-            mi_option_set(35, 1);
             mi_option_set(40, 1);
-            if cfg!(windows) {
-                mi_option_set(45, 4096);
-            }
         }
     }
     // Drain long-lived worker thread heaps before they park idle so temporary JSON/HTTP/SQLite/
@@ -48,11 +43,17 @@ fn commit_pages_on_demand() {
     opencode_plugin_runtime::tasks::configure_on_idle(collect_thread_heap);
 }
 
+/// No-op on Windows and macOS: `std::alloc::System` runs on `SegmentHeap` (Windows, via
+/// `apps/desktop/assets/windows/app.manifest`, #2685) or `libmalloc` / `xzone_malloc` (macOS),
+/// both of which commit and scavenge OS pages automatically across threads.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn commit_pages_on_demand() {}
+
 /// Collects the calling thread's mimalloc heap (`mi_collect(true)`, including full-page
-/// cross-thread frees and retired pages) and purges free arena slices back to the OS without
-/// taking the Windows process-heap lock (`HeapCompact`). Called by long-lived worker threads
-/// before parking and by active 30-second sweeps on heap drops or periodic overhead intervals.
-#[cfg(not(target_arch = "wasm32"))]
+/// cross-thread frees and retired pages) and purges free arena slices back to the OS on Linux.
+/// Called by long-lived worker threads before parking, on tab close, and by active 30-second
+/// sweeps on heap drops or periodic overhead intervals.
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 #[allow(unsafe_code)]
 pub(crate) fn collect_thread_heap() {
     unsafe extern "C" {
@@ -62,10 +63,14 @@ pub(crate) fn collect_thread_heap() {
     unsafe { mi_collect(true) }
 }
 
-/// Non-forced mimalloc thread-heap collection (`mi_collect(false)`) for active periodic sweeps:
-/// reclaims abandoned segments without synchronously purging OS pages or locking the Windows
-/// process heap on the UI thread.
-#[cfg(not(target_arch = "wasm32"))]
+/// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): both scavenge
+/// freed OS pages automatically across threads without per-thread collection.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn collect_thread_heap() {}
+
+/// Non-forced mimalloc thread-heap collection (`mi_collect(false)`) for active periodic sweeps
+/// on Linux: reclaims abandoned segments without synchronously purging OS pages.
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 #[allow(unsafe_code)]
 pub(crate) fn purge_free_pages_soft() {
     unsafe extern "C" {
@@ -75,19 +80,93 @@ pub(crate) fn purge_free_pages_soft() {
     unsafe { mi_collect(false) }
 }
 
-/// `App::rest`: mimalloc collects this thread's heap and purges every free page now; on Windows
-/// the process heap compacts too. (On Linux/glibc, Rune's own rest trim reclaims C-library arenas
-/// off the UI thread via `App::trim_c_heap_at_rest(true)`.)
-#[cfg(not(target_arch = "wasm32"))]
+/// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): Windows
+/// decommits freed `SegmentHeap` / NT-heap LFH & VS caches off the UI thread on quiet active sweeps
+/// via `optimize_windows_heaps_bg` (without `HeapCompact`) and runs full compaction strictly on
+/// all-windows-idle `on_rest`.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn purge_free_pages_soft() {}
+
+#[cfg(windows)]
+static WIN_HEAP_OPT_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Trims front-end LFH/VS allocation caches and decommits already-freed pages across eligible
+/// Windows process heaps via `HeapSetInformation(NULL, HeapOptimizeResources, ...)` without
+/// calling `HeapCompact`, never paging out live allocations. Synchronous; called directly only
+/// inside `purge_free_pages` on all-windows-idle `App::on_rest` and off-UI via
+/// `optimize_windows_heaps_bg`.
+#[cfg(windows)]
 #[allow(unsafe_code)]
+pub(crate) fn optimize_windows_heaps() {
+    // SAFETY: a null handle with `HeapOptimizeResources` is the documented form to trim front-end
+    // allocation caches on eligible heaps in the process; `info` is initialized with
+    // `HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION` and its exact byte size.
+    unsafe {
+        use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+        use windows_sys::Win32::System::SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        };
+        let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+            Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+            Flags: 0,
+        };
+        let _ = HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<HEAP_OPTIMIZE_RESOURCES_INFORMATION>(),
+        );
+    }
+}
+
+/// Schedules `optimize_windows_heaps` on a background task worker so active UI frames never block
+/// on internal Windows heap locks. Overlapping requests are skipped while a pass is in flight.
+#[cfg(windows)]
+pub(crate) fn optimize_windows_heaps_bg() {
+    use std::sync::atomic::Ordering;
+    if WIN_HEAP_OPT_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WIN_HEAP_OPT_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    if rune::task::spawn("win-heap-opt", move || {
+        let _guard = Guard;
+        optimize_windows_heaps();
+    })
+    .is_err()
+    {
+        WIN_HEAP_OPT_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// `App::rest`: on Linux, mimalloc collects this thread's heap and purges every free page now; on
+/// Windows, `optimize_windows_heaps` trims front-end allocation caches on eligible process heaps
+/// before `HeapCompact(GetProcessHeap(), 0)` compacts the process heap (coalescing any subsegments
+/// just flushed back to the backend across Rust allocations plus UI Automation, COM, and the D3D
+/// runtime). Omitted on macOS where `libmalloc` / `xzone_malloc` auto-scavenges 16 KiB magazines
+/// without risking `malloc_zone_pressure_relief` stalls across animating sibling windows or Metal
+/// zones. (On Linux/glibc, Rune's own rest trim reclaims C-library arenas off the UI thread via
+/// `App::trim_c_heap_at_rest(true)`.)
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
 pub(crate) fn purge_free_pages() {
     collect_thread_heap();
-    // The process heap (UI Automation, COM, the D3D runtime and driver) keeps freed pages
-    // committed; compacting it gives its large free blocks back.
     #[cfg(windows)]
-    // SAFETY: the process heap lives as long as the process; HeapCompact takes its lock.
-    unsafe {
-        windows_sys::Win32::System::Memory::HeapCompact(windows_sys::Win32::System::Memory::GetProcessHeap(), 0);
+    {
+        optimize_windows_heaps();
+        #[allow(unsafe_code)]
+        // SAFETY: the process heap lives as long as the process and `HeapCompact` takes its lock.
+        unsafe {
+            use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+            HeapCompact(GetProcessHeap(), 0);
+        }
     }
 }
 
@@ -96,7 +175,7 @@ pub(crate) fn purge_free_pages() {
 extern crate ureq_web as ureq;
 
 pub use session_view::{
-    agent_start, disclosure, fold, jump, line_reveal, odometer, palette, question_row,
+    disclosure, fold, jump, line_reveal, odometer, palette, question_row,
     subagent_card as agent_rows_view, themes, turns,
 };
 
@@ -287,7 +366,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
     let resize_sync = if harness_log::legacy_windows() { rune::ResizeSync::Off } else { rune::ResizeSync::On };
     #[cfg(not(windows))]
     let resize_sync = rune::ResizeSync::On;
-    menubar::install(
+    let app = menubar::install(
         app
             .gpu_backend(rune::GpuBackend::Metal)
             // Windows: opt into Rune's drag-only synchronized resize path so top/left-edge drags
@@ -308,18 +387,21 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             .turn_scope(servers::runtime::enter, servers::runtime::leave)
             .on_modifiers(view::home_modifiers)
             .on_visibility(visibility)
+            .on_placement(App::on_window_placement)
             // Tab reaches every control on a Mac whatever its Keyboard navigation setting says,
             // as official's page does in Chromium: with the setting off (macOS's default), shipped
             // 2.2.7 Tabs through Home, Search sessions, New session, a reply's buttons and the
             // prompt, where AppKit's rule left only the prompt and the tab strip.
             .tab_visits_controls(true)
-            // The timeline's jump-to-latest button and the composer's drop zone blur what is behind
-            // them: the app's only effect. Rune compiles that pipeline on a low-priority thread once
-            // the window rests (opt-in since rune#2006, per effect since rune#2011), so the button's
-            // first showing in a scroll does not wait for the GPU driver (about 80 to 100 ms on a
-            // cold shader cache). Nothing else is named: no layer blur, no blend is compiled ahead.
+            // The composer's file-drag drop zone blurs what is behind it (the app's only
+            // `backdrop_blur` surface; jump-to-latest uses its 92% `p.frost` tint directly to keep
+            // macOS AFBC active). Rune compiles that pipeline on a low-priority thread once the
+            // window rests (opt-in since rune#2006, per effect since rune#2011), so the first drag
+            // does not wait for the GPU driver (~80-100 ms cold).
             // On Linux/glibc, C libraries (Mesa/Vulkan, GLib/GIO, fontconfig) still allocate via
-            // glibc while Rust uses mimalloc; opt in to Rune's rest-only off-UI-thread malloc_trim.
+            // glibc while Rust uses mimalloc; opt in to Rune's off-UI-thread malloc_trim, which
+            // runs both on `App::on_rest` and every 30 s of sustained active drawing via
+            // `RestEffect::TrimUnused`.
             .trim_c_heap_at_rest(true)
             .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
             .titlebar(rune::Titlebar::new(view::TITLEBAR_H))
@@ -328,7 +410,10 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
                 traffic_lights: Some((20.0, 25.0)),
                 drag_regions: true,
             }),
-    )
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.on_open_files(diag_viewer::on_open_files).on_active_trim(App::active_trim);
+    app
 }
 
 /// The windows' last step on the way out (`rune::fast_exit`), on the UI thread once every window's
@@ -380,6 +465,9 @@ fn quit_last() {
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    // Configure mimalloc on Linux before any `run_native` helper allocates on the main thread so
+    // initial small pages commit in 16 KiB steps on demand (no-op on Windows/macOS system heaps).
+    commit_pages_on_demand();
     // Before anything is started: what this process starts doesn't inherit the installer's layer.
     #[cfg(windows)]
     launch::compat_layer::shed();
@@ -389,7 +477,6 @@ pub fn run_native() {
     // The setup's run of a new install: the GPU's cache is made and nothing else starts.
     #[cfg(windows)]
     launch::warm_gpu_if_asked();
-    commit_pages_on_demand();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     shell::memory_reclaim::bound_glibc_arenas();
     #[cfg(feature = "alloc-sites")]
@@ -458,7 +545,7 @@ pub fn run_native() {
         .name("theme-warm".into())
         .spawn(|| {
             for dark in [true, false] {
-                session_view::palette::kit(session_view::palette::pal(dark));
+                session_view::palette::kit(&session_view::palette::pal(dark));
             }
         })
         .ok();
@@ -518,12 +605,17 @@ pub fn run_native() {
     let perf_handle = crate::shell::perf::WindowHandle::new();
     let perf_init = perf_handle.clone();
     let perf_obs = perf_handle.clone();
+    let preview_popup = crate::view::tab_preview::PopupBridge::new();
+    let (preview_init, preview_win, preview_rel) = (preview_popup.clone(), preview_popup.clone(), preview_popup);
     let app = rune_app(AppSpec { families: appearance::launch_families(), ..spec(App::new) })
         .init(move || {
             let mut s = App::new();
             crate::shell::perf::install(&mut s, perf_init);
+            crate::view::tab_preview::install(&mut s, preview_init);
             s
-        });
+        })
+        .on_window(move |win| preview_win.on_window(win))
+        .on_window_released(move |_| preview_rel.on_window_released());
     let handle = app.handle();
     let mut motion_log = motion_log::Log::default();
     let display_hz = std::rc::Rc::new(std::cell::Cell::new(None::<f64>));
@@ -552,7 +644,10 @@ pub fn run_native() {
             }
             if let Some(frame) = telemetry::last_frame() { telemetry::drawn(rt.state.painted_session(), frame); }
             motion_log.frame(rt);
+            diag_capture::on_frame_drawn(rt);
+            crate::view::tab_preview::on_frame_drawn(&rt.state);
         })
+        .on_focus(|s, focused, tx| crate::view::tab_preview::on_window_focus(s, focused, tx))
         .on_close(|s, _| {
             plugin_host::on_app_before_quit(Some(s));
             plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
@@ -591,6 +686,14 @@ pub mod web_api {
 
     pub fn new_app() -> App {
         App::new()
+    }
+
+    #[cfg(feature = "web-preview")]
+    pub const PREVIEW_STORY: &str = crate::stories::COMPOSER_STORY_PATH;
+
+    #[cfg(feature = "web-preview")]
+    pub fn new_preview_app() -> App {
+        App::new_preview()
     }
 
     pub fn launch_families() -> (&'static str, &'static str) {

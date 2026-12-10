@@ -4,18 +4,21 @@
 //! so they never wake the window.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use opencode_plugin_runtime::bindings::{Encoded, TypedCompleter, services::diagnostics as binding};
+use opencode_plugin_spec as spec;
 use rune::time::Instant;
 use serde_json::{Value as Json, json};
 
 use super::{
-    Completer, Data, HostCtx, JsError, JsResult, Val, arg_data, arg_opt_str, arg_str, arg_val,
-    async_method, data_to_val, json_to_val, map, method, record, snapshot, with_app,
+    Data, HostCtx, JsError, JsResult, Val, arg_val, data_to_val, method, snapshot, spec_half,
+    with_app,
 };
 use crate::App;
 use crate::plugin_host::cx::{self, Dep, Request};
@@ -35,58 +38,118 @@ pub fn debug_build() -> bool {
     )
 }
 
-pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    let own = vmx.half.id.clone();
-    method(ctx, obj, "Metrics", move |ctx, args| {
-        let plugin = arg_opt_str(ctx, args, 0)?;
-        with_app("Diagnostics.Metrics", |app| {
-            let id = plugin.unwrap_or_else(|| own.to_string());
-            let Some(m) = app.plugins.metrics(&id).filter(|_| debug_build()) else {
-                return Ok(Val::NULL);
-            };
-            Ok(record(ctx, 3, |out| {
-                out.num("memoryKb", m.memory_kb);
-                out.num("renderUs", m.render_us);
-                out.num("memoHitRate", m.memo_hit_rate);
-            }))
-        })
-    });
-    method(ctx, obj, "Memory", |ctx, _| {
+struct DiagnosticsHost {
+    own: Rc<str>,
+    is_builtin_perf: bool,
+}
+
+impl binding::Service for DiagnosticsHost {
+    fn memory(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+    ) -> JsResult<Encoded<Option<BTreeMap<String, serde_json::Value>>>> {
         if !debug_build() {
-            return Ok(Val::NULL);
+            return Ok(Encoded::Value(None));
         }
-        let val = serde_json::from_str(&crate::plugin_host::memory::report()).unwrap_or(Json::Null);
-        Ok(json_to_val(ctx, &val))
-    });
-    method(ctx, obj, "Plugins", |ctx, _| {
-        with_app("Diagnostics.Plugins", |app| {
-            let ids: Vec<Val> = app.plugins.running().map(|(_, p)| ctx.new_str(p.manifest.id.as_str())).collect();
-            Ok(ctx.new_array_from(&ids))
+        let val = serde_json::from_str::<Json>(&crate::plugin_host::memory::report()).unwrap_or(Json::Null);
+        let map: Option<BTreeMap<String, serde_json::Value>> = match val {
+            Json::Object(m) => Some(m.into_iter().collect()),
+            _ => None,
+        };
+        Ok(Encoded::Value(map))
+    }
+
+    fn metrics(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        plugin_id: Option<String>,
+    ) -> JsResult<Encoded<Option<spec::PluginMetrics>>> {
+        with_app("Diagnostics.Metrics", |app| {
+            let id = plugin_id.as_deref().unwrap_or(&self.own);
+            let out = app.plugins.metrics(id).filter(|_| debug_build()).map(|m| {
+                spec::PluginMetrics {
+                    memory_kb: m.memory_kb,
+                    render_us: m.render_us,
+                    memo_hit_rate: m.memo_hit_rate,
+                }
+            });
+            Ok(out.into())
         })
-    });
-    method(ctx, obj, "Get", |ctx, args| {
-        let name = arg_str(ctx, args, 0)?;
+    }
+
+    fn plugins(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<String>>> {
+        with_app("Diagnostics.Plugins", |app| {
+            let ids: Vec<String> =
+                app.plugins.running().map(|(_, p)| p.manifest.id.clone()).collect();
+            Ok(ids.into())
+        })
+    }
+
+    fn get(&self, ctx: &mut HostCtx<'_>, name: String) -> JsResult<Val> {
         cx::read(Dep::Dev(name.clone()));
         with_app("Diagnostics.Get", |app| Ok(data_to_val(ctx, &get(app, &name))))
-    });
-    let p = vmx.half.id.clone();
-    method(ctx, obj, "Set", move |ctx, args| {
-        let name = arg_str(ctx, args, 0)?;
-        let value = arg_data(ctx, args, 1)?;
+    }
+
+    fn set(&self, ctx: &mut HostCtx<'_>, name: String, value: Val) -> JsResult<()> {
+        let value = Data::from_val(ctx, value);
         if name == "memoryLog" {
             let now_ms = with_app("Diagnostics.Set", |app| Ok(*app.now_ms))?;
             memory_log(matches!(value, Data::Bool(true)), now_ms);
             crate::plugin_host::bump();
-            return Ok(Val::UNDEFINED);
+            return Ok(());
         }
         if debug_build() {
-            cx::ask(&p, Request::Dev { name, value });
+            cx::ask(&self.own, Request::Dev { name, value });
         }
-        Ok(Val::UNDEFINED)
-    });
-    // Available on EVERY build channel (local, dev, beta, prod); targets a window half only.
+        Ok(())
+    }
+
+    fn heap_snapshot_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        done: TypedCompleter<spec::SaveResult>,
+    ) -> JsResult<()> {
+        heap_snapshot(done)
+    }
+
+    fn perf_export_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        done: TypedCompleter<spec::SaveResult>,
+    ) -> JsResult<()> {
+        let denied = || spec::SaveResult {
+            path: None,
+            error: Some("PerfExportAsync is restricted to the bundled perf window half".into()),
+        };
+        if !self.is_builtin_perf {
+            done.resolve(denied());
+            return Ok(());
+        }
+        let ran = cx::with_app(|app| {
+            if !app.plugins.is_builtin_plugin("perf") {
+                done.resolve(denied());
+                return;
+            }
+            crate::shell::perf::start_export(app, done.into_raw());
+        });
+        if ran.is_none() {
+            return Err(JsError::runtime("Diagnostics.PerfExportAsync needs a window"));
+        }
+        Ok(())
+    }
+}
+
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     let is_window_half = vmx.half.kind == crate::plugin_host::plugin::Kind::Window;
-    method(ctx, obj, "Perf", move |ctx, _| {
+    let is_builtin_perf = is_window_half && vmx.half.is_builtin("perf");
+    binding::register(
+        ctx,
+        obj,
+        spec_half(vmx.half.kind),
+        Rc::new(DiagnosticsHost { own: vmx.half.id.clone(), is_builtin_perf }),
+    )?;
+    // Available on EVERY build channel (local, dev, beta, prod); targets a window half only.
+    method(ctx, obj, binding::KEY_PERF.as_str(), move |ctx, _| {
         if !is_window_half {
             return Ok(Val::NULL);
         }
@@ -99,7 +162,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         let stamp = perf_snapshot_stamp(pub_rev, &snap);
         snapshot(ctx, "perf", stamp, |ctx| Ok(crate::shell::perf::snapshot::to_js_val(ctx, &snap)))
     });
-    method(ctx, obj, "PerfSummary", move |ctx, _| {
+    method(ctx, obj, binding::KEY_PERF_SUMMARY.as_str(), move |ctx, _| {
         if !is_window_half {
             return Ok(Val::NULL);
         }
@@ -115,7 +178,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         })
     });
     let perf_plugin = vmx.half.id.clone();
-    method(ctx, obj, "PerfControl", move |ctx, args| {
+    method(ctx, obj, binding::KEY_PERF_CONTROL.as_str(), move |ctx, args| {
         if !is_window_half {
             return Ok(ctx.new_str("noWindow"));
         }
@@ -153,25 +216,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
         cx::ask(&perf_plugin, Request::PerfControl(control));
         Ok(ctx.new_str("queued"))
     });
-    let is_builtin_perf = is_window_half && vmx.half.is_builtin("perf");
-    async_method(ctx, obj, "PerfExportAsync", move |_, _, done| {
-        if !is_builtin_perf {
-            done.complete(map([("error", Data::String("PerfExportAsync is restricted to the bundled perf window half".into()))]));
-            return Ok(());
-        }
-        let ran = cx::with_app(|app| {
-            if !app.plugins.is_builtin_plugin("perf") {
-                done.complete(map([("error", Data::String("PerfExportAsync is restricted to the bundled perf window half".into()))]));
-                return;
-            }
-            crate::shell::perf::start_export(app, done);
-        });
-        if ran.is_none() {
-            return Err(JsError::runtime("Diagnostics.PerfExportAsync needs a window"));
-        }
-        Ok(())
-    })?;
-    async_method(ctx, obj, "HeapSnapshotAsync", |_, _, done| heap_snapshot(done))
+    Ok(())
 }
 
 fn perf_snapshot_stamp(pub_rev: u64, snap: &crate::shell::perf::snapshot::PerfSnapshot) -> u64 {
@@ -203,6 +248,14 @@ pub fn get(app: &App, name: &str) -> Data {
     match name {
         "sources.enabled" => word(if on(k.get(&SOURCES_ENABLED)) { "on" } else { "off" }),
         "sources.icons" => word(if on(k.get(&SOURCES_ICONS)) { "site" } else { "letters" }),
+        // ⌘⇧K › Composer chrome › Ring and cost, for the Context plugin's header button.
+        "chrome.usage" => word(match k.get(&session_view::knobs::USAGE_SPACING).round() as u8 {
+            1 => "airy",
+            2 => "hairline",
+            3 => "wide",
+            4 => "pill",
+            _ => "dot",
+        }),
         "perf.seed" => crate::shell::perf::seed_view_data(app),
         _ if !debug_build() => Data::Nil,
         "speed" => Data::Number(f64::from(k.get(&crate::knobs::SPEED))),
@@ -225,7 +278,9 @@ pub fn apply(app: &mut App, name: &str, value: Data, tx: &mut rune::Tx) {
         ("speed", Data::Number(x)) => app.diag.knobs.set(&crate::knobs::SPEED, x as f32),
         ("speed", Data::Integer(x)) => app.diag.knobs.set(&crate::knobs::SPEED, x as f32),
         ("slow", Data::Bool(on)) => app.diag.knobs.set(&crate::knobs::SLOW, if on { 1.0 } else { 0.0 }),
-        ("knobs", Data::Bool(open)) if open != app.diag.knobs.open => app.diag.knobs.toggle(),
+        ("knobs", Data::Bool(open)) if open != app.diag.knobs.open => {
+            crate::knobs::toggle(app, tx);
+        }
         ("components", _) => tx.open_playground(),
         ("direction", Data::String(d)) => opencode_i18n::set_direction(if d == "rtl" {
             opencode_i18n::Direction::Rtl
@@ -351,20 +406,20 @@ fn append(file: &Path, now: i64) -> std::io::Result<()> {
 /// `opencode-heap-<time>` folder in Downloads holding the app's own server's heap snapshot,
 /// `memory.json` and `manifest.json`, written last so a script can wait for it. The app is
 /// native, so its own process is measured rather than snapshotted.
-fn heap_snapshot(done: Completer) -> JsResult<()> {
+fn heap_snapshot(done: TypedCompleter<spec::SaveResult>) -> JsResult<()> {
     let started = cx::with_app(|app| *app.now_ms)
         .ok_or_else(|| JsError::runtime("Diagnostics.HeapSnapshotAsync needs a window"))?;
     let server = crate::servers::runtime::own_server();
-    let failed = |e: String| map([("error", Data::String(e))]);
+    let failed = |e: String| spec::SaveResult { path: None, error: Some(e) };
     let Some(directory) =
         crate::dirs::downloads().map(|d| d.join(format!("opencode-heap-{}", stamp(started))))
     else {
-        done.complete(failed("There is no downloads folder".into()));
+        done.resolve(failed("There is no downloads folder".into()));
         return Ok(());
     };
     // Snapshots hold prompts, file contents and credentials.
     if let Err(e) = private_dir(&directory) {
-        done.complete(failed(e.to_string()));
+        done.resolve(failed(e.to_string()));
         return Ok(());
     }
     crate::plugin_host::tasks::log(format!("capturing heap snapshots: {}", directory.display()));
@@ -391,22 +446,22 @@ fn heap_snapshot(done: Completer) -> JsResult<()> {
         };
         let now = started + clock.elapsed().as_millis() as i64;
         let dir = directory.display().to_string();
-        done.complete(match write(&directory, &before, server, started, now) {
+        done.resolve(match write(&directory, &before, server, started, now) {
             Ok(None) => {
                 crate::plugin_host::tasks::log(format!(
                     "heap snapshots captured: {dir} complete=true"
                 ));
-                map([("path", Data::String(dir))])
+                spec::SaveResult { path: Some(dir), error: None }
             }
             Ok(Some(e)) => {
                 crate::plugin_host::tasks::log(format!(
                     "heap snapshots captured: {dir} complete=false"
                 ));
-                map([("path", Data::String(dir)), ("error", Data::String(e))])
+                spec::SaveResult { path: Some(dir), error: Some(e) }
             }
             Err(e) => {
                 crate::plugin_host::tasks::log(format!("heap snapshot capture failed: {e}"));
-                map([("error", Data::String(e.to_string()))])
+                spec::SaveResult { path: None, error: Some(e.to_string()) }
             }
         });
     });

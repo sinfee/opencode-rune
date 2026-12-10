@@ -27,53 +27,68 @@ pub const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 /// Shell mode's editor (`editor.tsx:322`): the prompt's 13/20 at 440 in the mono face, -0.04 tracking.
 pub const SHELL_PROMPT: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
 
-/// Where sent prompt `local` shows up. When the timeline shows its end, every prompt — short,
-/// wrapped, or scrolled past `COMPOSER_MAX_H` — rises cleanly out of the editor slot on one
-/// unified `SLIDE` spring (Rune's slot-clipped `Tx::launch_gated` masks the bottom edge at the
-/// composer toolbar and holds `Pending` invisible until landing). Read further up, nothing flies:
-/// the timeline cuts to its end, where the message already stands.
+/// Where sent prompt `local` shows up. Under Smooth Timeline (`!reduced_motion()`), a detached
+/// timeline glides smoothly to its end via `tx.scroll_to(..., 0.0, f32::MAX)` (matching
+/// `packages/app/src/session/timeline/virtualizer.tsx` `behavior: "smooth"`): when the tail sits
+/// inside the mounted `0.5`-viewport bottom overscan, the prompt also rises cleanly out of the
+/// composer on `SLIDE`; further up, Rune's two-viewport pre-jump remounts under `Commit::Instant`
+/// and glides down smoothly without re-fading settled history rows (`#2713`). Under Reduce Motion
+/// (or with Smooth Timeline off), `tx.scroll_to_y(..., f32::MAX)` snaps straight to the end.
 pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
-    if s.ends().at_end(session) {
-        if s.smooth_timeline() && !s.reduced_motion() {
-            // Clear any earlier `tx.instant()` (e.g. closing an open suggestion/history popover)
-            // and opt poll-driven sends (dictation, held-submit) into `SLIDE` motion.
-            tx.animated();
-            tx.unclipped_flights();
+    let at_end = s.ends().at_end(session);
+    let smooth = s.smooth_timeline() && !s.reduced_motion();
+    let has_attachments = !opencode_kit::mention::user_path_attachments(local).is_empty()
+        || !opencode_kit::model::user_files(local).is_empty()
+        || !opencode_kit::model::user_secrets(local).is_empty();
+    let reserve = if has_attachments { 80.0 } else { 0.0 };
+    let tail_mounted = at_end
+        || (!s.ends().far(session)
+            && s.ends().recall.marks(session).tail_in_overscan(crate::timeline::BOTTOM_OVERSCAN, reserve));
+    if !at_end {
+        let target = format!("scroll-{session}");
+        if smooth {
+            tx.scroll_to(target, 0.0, f32::MAX);
+        } else {
+            s.ends_mut().set_at_end(session, true);
+            tx.scroll_to_y(target, f32::MAX);
         }
+    }
+    launch_at_end(s, session, local, from, smooth, tail_mounted, tx);
+}
+
+fn launch_at_end<S: TimelineHost>(
+    s: &mut S,
+    session: &str,
+    local: &str,
+    from: &str,
+    smooth: bool,
+    launch: bool,
+    tx: &mut Tx,
+) {
+    if smooth {
+        // Clear any earlier `tx.instant()` (e.g. closing an open suggestion/history popover)
+        // and opt poll-driven sends (dictation, held-submit) into `SLIDE` motion.
+        tx.animated();
         tx.motion(opencode_ui::roll::SLIDE);
         tx.follow_edge();
-        let gate = s.working_state().fades.launch(local);
-        tx.launch_gated(from, format!("u-{local}/bubble"), gate);
-    } else {
-        // Re-attach follow immediately alongside the instant scroll jump so a same-tick settle
-        // cannot snap back to the old scrolled-up anchor (`interaction.ts:183-199`), while keeping
-        // the commit animated so a multi-line composer shrinks smoothly on `SLIDE` and
-        // `Fades::cut` keeps `working-status` from flying across the scroll cut.
-        s.ends_mut().set_at_end(session, true);
-        tx.scroll_to_bottom_instant(format!("scroll-{session}"));
-        if s.smooth_timeline() && !s.reduced_motion() {
-            s.working_state().fades.cut();
-            tx.animated();
-            tx.motion(opencode_ui::roll::SLIDE);
-            tx.follow_edge();
+        if launch {
+            tx.unclipped_flights();
+            attachments::launch_prompt(s, session, local, from, tx);
         } else {
-            tx.instant();
+            s.working_state().fades.cut();
         }
+    } else {
+        s.working_state().fades.cut();
+        tx.instant();
     }
 }
 
 /// Like [`land`], but keeps a scrolled-up timeline where it is instead of jumping to the end.
 pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
+    let smooth = s.smooth_timeline() && !s.reduced_motion();
     if s.ends().at_end(session) {
-        if s.smooth_timeline() && !s.reduced_motion() {
-            tx.animated();
-            tx.unclipped_flights();
-        }
-        tx.motion(opencode_ui::roll::SLIDE);
-        tx.follow_edge();
-        let gate = s.working_state().fades.launch(local);
-        tx.launch_gated(from, format!("u-{local}/bubble"), gate);
-    } else if s.smooth_timeline() && !s.reduced_motion() {
+        launch_at_end(s, session, local, from, smooth, true, tx);
+    } else if smooth {
         s.working_state().fades.cut();
         tx.animated();
         tx.motion(opencode_ui::roll::SLIDE);
@@ -127,25 +142,37 @@ pub fn ghost(p: &Pal, key: &str, label: &str, chevron: bool, color: Color) -> El
 }
 
 /// [`ghost`] around any label: `button-v2` ghost-muted at size normal (`button.css:41-44,
-/// 247-283`), 28 tall with 6 pt corners and 11 in from its start. The chevron
-/// (`editor.tsx:1108`, `-ms-0.5 -me-1` on the 6 pt gap) sits 4 after the label and 7 in
-/// from the end, in `icon-icon-muted`, or `icon-icon-base` while its menu is `open`. Its
-/// keyboard ring sits 2 inside it, where the toolbar's clip can't cut it (`editor.css:70-73`).
+/// 247-283`), 28 tall with 6 pt corners and 11 in from its start.
 pub fn ghost_with(p: &Pal, key: &str, label: El, chevron: bool, open: bool) -> El {
-    row()
+    ghost_caret(p, key, label, if chevron { crate::knobs::Caret::Always } else { crate::knobs::Caret::Never }, open)
+}
+
+/// [`ghost_with`] with a [`Caret`](crate::knobs::Caret) mode. The chevron (`editor.tsx:1108`,
+/// `-ms-0.5 -me-1` on the 6 pt gap) sits 4 after the label and 7 in from the end, in
+/// `icon-icon-muted` (`icon-icon-base` while `open`); in `Hover` its 16 pt box stays in layout so
+/// hovering never shifts neighbours. Its keyboard ring sits 2 inside it (`editor.css:70-73`).
+pub fn ghost_caret(p: &Pal, key: &str, label: El, caret: crate::knobs::Caret, open: bool) -> El {
+    let room = caret.takes_room();
+    let chevron = room.then(|| {
+        let g = icon(&ic::CHEVRON_DOWN, 16.0).key("chevron").color(if open { p.icon } else { p.icon_muted }).opacity_motion(crate::style::INSTANT);
+        if caret == crate::knobs::Caret::Hover && !open && !crate::style::hover_none() { g.group_opacity(0.0, 1.0) } else { g }
+    });
+    let b = row()
         .key(key)
         .role("button")
         .h(28.0)
         .pl(11.0)
-        .pr(if chevron { 7.0 } else { 11.0 })
+        .pr(if room { 7.0 } else { 11.0 })
         .gap(4.0)
         .center_y()
         .radius(6.0)
         .hover(p.hover)
         .press(p.pressed)
+        .hover_motion(crate::style::INSTANT, crate::style::INSTANT)
         .focus_inset(p)
         .child(label)
-        .children(chevron.then(|| icon(&ic::CHEVRON_DOWN, 16.0).key("chevron").color(if open { p.icon } else { p.icon_muted })))
+        .children(chevron);
+    if caret == crate::knobs::Caret::Hover { b.hover_group() } else { b }
 }
 
 /// The `/` between a provider and its model (`slash.css`): the neighbouring text's size and
@@ -174,7 +201,7 @@ pub fn attach_button<S: ComposerHost>(p: &Pal) -> El {
         .hover(p.hover)
         .press(p.pressed)
         .focus_inset(p)
-        .on_press_tx(S::composer_pick_attachment)
+        .on_press(S::composer_pick_attachment)
         .child(icon(&ic::PLUS, 16.0).color(p.icon_muted))
 }
 
@@ -264,56 +291,36 @@ pub trait ComposerHost: TimelineHost {
     fn composer_send_in_place(&mut self, tx: &mut Tx) {
         self.composer_send(tx);
     }
-    fn composer_shift_held(&self) -> bool {
-        false
-    }
+    fn composer_shift_held(&self) -> bool { false }
     /// Whether bare Alt/Option is currently held (for `Alt+Click` to `@`-mention an attachment,
     /// `editor.tsx:990-1018`, `opencode#68157`).
-    fn composer_alt_held(&self) -> bool {
-        false
-    }
+    fn composer_alt_held(&self) -> bool { false }
     /// Attachment key (`inline_attachment_key` or `path_attachment_key`) highlighted in the open
     /// `@` mentions popover, used to highlight that chip and dim the others (`editor.tsx:207`).
-    fn composer_active_attachment(&self) -> Option<String> {
-        None
-    }
+    fn composer_active_attachment(&self) -> Option<String> { None }
     /// Inserts an inline `@` mention pill for composer attachment `key` (`opencode#68157`).
     fn composer_mention_attachment(&mut self, _key: &str, _tx: &mut Tx) {}
     fn composer_stop(&mut self, tx: &mut Tx);
 
-    fn composer_attachments(&self) -> &[Attachment] {
-        &[]
-    }
+    fn composer_attachments(&self) -> &[Attachment] { &[] }
     fn composer_remove_attachment(&mut self, _identity: &str) {}
-    fn composer_paste_attachment(&mut self, _attachment: Attachment) -> bool {
-        false
-    }
+    fn composer_paste_attachment(&mut self, _attachment: Attachment) -> bool { false }
     /// Files pasted from the clipboard (Finder's ⌘C); true when the host attached them.
-    fn composer_paste_files(&mut self, _files: &[std::path::PathBuf]) -> bool {
-        false
-    }
+    fn composer_paste_files(&mut self, _files: &[std::path::PathBuf]) -> bool { false }
     /// Reads the clipboard into the composer (used by the native context-menu Paste item).
-    fn composer_request_paste(&mut self, tx: &mut Tx) {
-        tx.request_paste();
-    }
+    fn composer_request_paste(&mut self, tx: &mut Tx) { tx.request_paste(); }
     fn composer_pick_attachment(&mut self, _tx: &mut Tx) {}
 
-    fn composer_path_attachments(&self) -> &[PathAttachment] {
-        &[]
-    }
+    fn composer_path_attachments(&self) -> &[PathAttachment] { &[] }
     fn composer_remove_path_attachment(&mut self, _path: &str) {}
     /// Uploads still copying, by id, file name and percent sent.
-    fn composer_uploading(&self) -> Vec<(String, String, u32)> {
-        Vec::new()
-    }
+    fn composer_uploading(&self) -> Vec<(String, String, u32)> { Vec::new() }
     /// The upload card's cancel.
     fn composer_cancel_upload(&mut self, _id: &str) {}
-    fn composer_quote_chips(&self, _p: &Pal) -> Vec<El> {
-        Vec::new()
-    }
-    fn composer_has_extra_payload(&self) -> bool {
-        false
-    }
+    fn composer_quote_chips(&self, _p: &Pal) -> Vec<El> { Vec::new() }
+    fn composer_secret_chips(&self, _p: &Pal) -> Vec<El> { Vec::new() }
+    fn composer_secret_editor(&self, _p: &Pal) -> Option<El> { None }
+    fn composer_has_extra_payload(&self) -> bool { false }
 
     /// The key of the suggestion row the composer's popover highlights (`@`, `/`), which the
     /// prompt names as its active descendant while focus stays in it.
@@ -448,27 +455,24 @@ thread_local! {
     static SUBMIT_STOP_GUARD: std::cell::Cell<StopGuardState> = const { std::cell::Cell::new(StopGuardState::Ready) };
 }
 
-/// Records a pointer click on Send/Steer/Queue (`editor.tsx:1592,1736,1752`, `opencode#67542`).
-pub fn record_send_click<S: ComposerHost>(s: &S) {
-    let now = s.clock();
+fn step_stop_guard(ev: StopGuardEvent) -> StopGuardEffect {
     SUBMIT_STOP_GUARD.with(|cell| {
         let mut st = cell.get();
-        let _ = st.step(StopGuardEvent::SendClicked { now });
+        let eff = st.step(ev);
         cell.set(st);
-    });
+        eff
+    })
+}
+
+/// Records a pointer click on Send/Steer/Queue (`editor.tsx:1592,1736,1752`, `opencode#67542`).
+pub fn record_send_click<S: ComposerHost>(s: &S) {
+    let _ = step_stop_guard(StopGuardEvent::SendClicked { now: s.clock() });
 }
 
 /// Stops the run on a pointer Stop click unless it arrived within [`STOP_AFTER_SEND_SECS`] of a
 /// Send click (`editor.tsx:1587,1720`, `opencode#67542`).
 pub fn stop_from_click<S: ComposerHost>(s: &mut S, tx: &mut Tx) {
-    let now = s.clock();
-    let allow = SUBMIT_STOP_GUARD.with(|cell| {
-        let mut st = cell.get();
-        let eff = st.step(StopGuardEvent::StopClicked { now });
-        cell.set(st);
-        eff == StopGuardEffect::AllowStop
-    });
-    if allow {
+    if step_stop_guard(StopGuardEvent::StopClicked { now: s.clock() }) == StopGuardEffect::AllowStop {
         s.composer_stop(tx);
     }
 }
@@ -483,9 +487,17 @@ pub fn submit_button(p: &Pal, live: bool) -> El {
     submit_surface(el().key("submit").role("button").size(28.0, 28.0).radius(6.0).center(), p, live)
 }
 
-/// Button-v2 submit elevation, including the disabled ink, for icon and labelled buttons.
+/// Foreground ink for [`submit_button`] / [`submit_surface`] against `surface`: blends to 40%
+/// when disabled, matching `.opacity(0.4)` without allocating an isolated GPU layer.
+pub fn submit_ink(p: &Pal, surface: Color, live: bool) -> Color {
+    if live { p.q.submit_text } else { crate::palette::over(surface, p.q.submit_text, 0.4) }
+}
+
+/// Button-v2 submit elevation, including the disabled 40% alpha colors, for icon and labelled buttons.
 pub fn submit_surface(base: El, p: &Pal, live: bool) -> El {
-    let shadow = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| Shadow { y, blur, spread, color, inset, ..Shadow::default() };
+    let a = if live { 1.0 } else { 0.4 };
+    let dim = |c: Color| c.alpha(c.a * a);
+    let shadow = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| Shadow { y, blur, spread, color: dim(color), inset, ..Shadow::default() };
     let (white, black) = (Color::WHITE, Color::BLACK);
     let elevation = if p.dark {
         vec![
@@ -503,14 +515,14 @@ pub fn submit_surface(base: El, p: &Pal, live: bool) -> El {
     };
     let b = elevation
         .into_iter()
-        .fold(base.fill(p.q.submit), El::box_shadow)
-        .gradient(white.alpha(if p.dark { 0.6 } else { 0.2 }), white.alpha(0.0))
+        .fold(base.fill(dim(p.q.submit)), El::box_shadow)
+        .gradient(white.alpha((if p.dark { 0.6 } else { 0.2 }) * a), white.alpha(0.0))
         .motion(Spring::NONE)
         .motion_intent(MotionIntent::CUT);
     if !live {
         // Disabled, so neither clickable nor a Tab stop (`editor.tsx:1548`), under the not-allowed cursor
         // (`packages/ui/src/actions/submit.css:79`; Desktop's cursor reset leaves `:disabled` alone).
-        return b.opacity(0.4).disabled(true).focusable(false).hit().cursor(rune::Cursor::NotAllowed);
+        return b.disabled(true).focusable(false).hit().cursor(rune::Cursor::NotAllowed);
     }
     let (hover, pressed) = if p.dark { (black.alpha(0.08), black.alpha(0.4)) } else { (white.alpha(0.12), white.alpha(0.24)) };
     b.hover(hover).press(pressed).focus_default(p)
@@ -529,6 +541,14 @@ fn prompt_dir(field: El, shell: bool) -> El {
 /// Renders only an active request dock (question or permission) without the prompt composer,
 /// used on child/subagent sessions where no composer is shown
 /// (`packages/app/src/session/composer/session-composer-region.tsx:66-98`).
+fn apply_card_surface<S: ComposerHost>(s: &S, p: &Pal, box_el: El, has_face: bool) -> El {
+    if has_face && s.composer_face_bare() {
+        return box_el;
+    }
+    let underlay = if s.composer_border_underlay() { box_el.box_shadow(Pal::ring_out(p.bg_base)) } else { box_el };
+    underlay.fill(composer_fill(p)).elevate(p.raised).clip_soft(0.0)
+}
+
 pub fn request_dock<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
     let face = s.composer_face(p)?;
     let box_el = col()
@@ -537,13 +557,7 @@ pub fn request_dock<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
         .w_full()
         .max_w(crate::style::dock_w())
         .corners([RADIUS; 4]);
-    let box_el = if s.composer_face_bare() {
-        box_el
-    } else {
-        let underlay = if s.composer_border_underlay() { box_el.box_shadow(Pal::ring_out(p.bg_base)) } else { box_el };
-        underlay.fill(composer_fill(p)).elevate(p.raised).clip_soft(0.0)
-    };
-    Some(box_el.children(face))
+    Some(apply_card_surface(s, p, box_el, true).children(face))
 }
 
 pub fn composer<S: ComposerHost>(s: &S, p: &Pal) -> El {
@@ -566,12 +580,12 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
     let submit = (!docked).then(|| {
         let live = ready || stop || s.composer_dictating();
         let label = if stop { opencode_i18n::t!("ui.promptInput.stop") } else { opencode_i18n::t!("ui.promptInput.send") };
-        let b = submit_button(p, live).label(label).child(glyph.color(p.q.submit_text).transition(stop_glyph_swap()));
+        let b = submit_button(p, live).label(label).child(glyph.color(submit_ink(p, composer_fill(p), live)).transition(stop_glyph_swap()));
         // Official `<Tooltip placement="top" inactive={!stopping && disabled}>` and
         // `tabIndex={mode === "normal" ? undefined : -1}` (`editor.tsx:1546-1569`).
         if live {
             let b = if s.composer_shell_mode() { b.tab_index(-1) } else { b };
-            b.help(label).help_above().on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            b.help(label).help_above().on_press(move |s: &mut S, tx: &mut Tx| {
                 if stop {
                     stop_from_click(s, tx);
                 } else {
@@ -615,17 +629,13 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
     // A face with surfaces of its own keeps its shadows: no card under it and no clip over it.
     // Otherwise `--v2-elevation-raised` (`editor.tsx:248-251`): two drops, a 0.5 pt ring and
     // dark's lit top edge.
-    let box_el = if face.is_some() && s.composer_face_bare() {
-        box_el
-    } else {
-        let underlay = if s.composer_border_underlay() { box_el.box_shadow(Pal::ring_out(p.bg_base)) } else { box_el };
-        underlay.fill(composer_fill(p)).elevate(p.raised).clip_soft(0.0)
-    };
+    let box_el = apply_card_surface(s, p, box_el, face.is_some());
     let held = s.composer_held_height();
     let box_el = match held {
         Some(h) => box_el.h(h),
         None => box_el,
     };
+    let fade = !s.composer_edit().text.is_empty() || s.composer_edit().is_composing() || held.is_some();
     match face {
         Some(face) => box_el.children(face),
         None => box_el
@@ -634,7 +644,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
             // instead of blurring it so typing enters via `type_to_compose` as a stray keyboard focus.
             .preserve_focus_on_press(true)
             .press_on_down()
-            .on_press_tx(|s: &mut S, tx: &mut Tx| {
+            .on_press(|s: &mut S, tx: &mut Tx| {
                 if !s.composer_edit().focused {
                     let end = s.composer_edit().text.len();
                     let e = s.composer_edit_mut();
@@ -643,7 +653,8 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                 }
                 tx.focus("prompt", false);
             })
-            // Shell mode sends no attachments, so it shows none (`editor.tsx:272`).
+            // Shell mode sends no attachments or secrets, so it shows none (`editor.tsx:345`).
+            .children(if s.composer_shell_mode() { None } else { s.composer_secret_editor(p) })
             .children(if s.composer_shell_mode() { None } else { attachments::chips(s, p) })
             .child(
                 col()
@@ -658,14 +669,10 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                     .child(crate::scroller::scroller("editor-scroll").bar(crate::scroller::Bar::Styled(crate::scroller::native_bar(p))).build::<S>(
                         p,
                         {
-                            let vp = col()
-                                .w_full()
-                                .shrink()
-                                // `editor.css:9-20`: a fixed 16 fade over the top padding, and the
-                                // bottom feathering by as much as is left to scroll, up to 16.
-                                .clip_fade_linear(0.0, 16.0, 0.0, 0.0)
-                                .scroll_fade(rune::ScrollFade::feather(16.0).end_only())
-                                .scroll_margin(16.0);
+                            // Skip idle GPU clip-fade layers on an empty single-line prompt where
+                            // no text sits inside the top 16 pt or bottom 8 pt padding.
+                            let vp = col().w_full().shrink().scroll_fade(rune::ScrollFade::feather(16.0).end_only()).scroll_margin(16.0);
+                            let vp = if fade { vp.clip_fade_linear(0.0, 16.0, 0.0, 0.0) } else { vp };
                             if held.is_some() { vp.grow(1.0) } else { vp.max_h(COMPOSER_MAX_H) }
                         },
                                 // The scroll box keeps its 8 pt scroll bar's room at its end
@@ -689,14 +696,11 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                             .fill(composer_fill(p).alpha(0.92))
                                             .child(text(gt.to_owned()).font(TextStyle::new(12.0, 440.0).lh(18.0)).color(ghost_color(kind)).truncate())
                                     });
-                                    // While the field springs open to new lines its layout already
-                                    // holds them, so the scroll fade sees nothing hidden and the
-                                    // moving bottom edge would slice them: `prompt-clip` feathers
-                                    // that edge over the field's own 8 pt bottom padding, empty at
-                                    // rest. A node fades only its descendants (Rune's
-                                    // `paint/build/finish.rs`), so the fade sits on a wrapper; the
-                                    // ghost text beside it and the scroll bar stay whole.
-                                    col().key("editor-pad").w_full().pr(SCROLLBAR).child(col().key("prompt-clip").w_full().clip_fade_linear(0.0, 0.0, 0.0, 8.0).child(
+                                    // Feathers the bottom 8 pt padding while the prompt holds text
+                                    // or springs open to new lines (skipped when idle and empty).
+                                    let clip = col().key("prompt-clip").w_full();
+                                    let clip = if fade { clip.clip_fade_linear(0.0, 0.0, 0.0, 8.0) } else { clip };
+                                    col().key("editor-pad").w_full().pr(SCROLLBAR).child(clip.child(
                                         named_prompt(s, prompt_dir(
                                             crate::style::field(
                                                 s.composer_edit(),

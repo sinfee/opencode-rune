@@ -19,16 +19,20 @@ use crate::App;
 /// Whether `tab_id` is a plugin-owned embed tab (strictly hidden from the `Browser` service).
 pub fn is_embed_tab(app: &App, tab_id: u64) -> bool {
     app.kernel.slots.get(&EMBEDS).is_embed_tab(tab_id)
+        || crate::surfaces::files::pdf::is_pdf_tab(app, tab_id)
 }
 
 /// Embed tab IDs currently mounted in a visible surface (panel, dialog, popover, slot, or open
 /// auxiliary window) plus embeds currently loading their initial document.
 pub fn active_mounted_tab_ids(app: &App) -> Vec<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut out = crate::surfaces::files::pdf::active_visible_tab_ids(app);
+    #[cfg(target_arch = "wasm32")]
+    let mut out = Vec::new();
     let embeds = app.kernel.slots.get(&EMBEDS);
     if embeds.entries.is_empty() {
-        return Vec::new();
+        return out;
     }
-    let mut out = Vec::new();
     let parent_visible = !app.window.hidden
         && { #[cfg(not(target_arch = "wasm32"))] { !app.workspace_panes.browser.visibility.window.is_hidden() } #[cfg(target_arch = "wasm32")] { true } };
     for entry in embeds.entries.values() {
@@ -68,6 +72,9 @@ pub fn active_mounted_tab_ids(app: &App) -> Vec<u64> {
 
 /// Handles an engine-initiated tab close for a plugin embed tab.
 pub fn on_engine_tab_closed(app: &mut App, tab_id: u64) -> bool {
+    if crate::surfaces::files::pdf::on_engine_tab_closed(app, tab_id) {
+        return true;
+    }
     let Some(embed_id) = app.kernel.slots.get_mut(&EMBEDS).tab_to_embed.remove(&tab_id) else {
         return false;
     };
@@ -150,6 +157,7 @@ pub fn reap_plugin(app: &mut App, plugin_id: &str, keep_vm: Option<u64>) {
 
 /// Closes every embed owned by this window (called on window close/quit).
 pub fn close_all(app: &mut App) {
+    crate::surfaces::files::pdf::close_all(app);
     let tabs: Vec<u64> = app.kernel.slots.get(&EMBEDS).tab_to_embed.keys().copied().collect();
     for _tid in tabs {
         #[cfg(not(target_arch = "wasm32"))]
@@ -191,6 +199,12 @@ pub fn on_ime(app: &mut App, ime: &rune::Ime) -> bool {
         let Some(tid) = app.kernel.slots.get(&EMBEDS).focused_embed_tab else {
             return false;
         };
+        if !rune::Tracked::untracked(&app.workspace_panes.browser)
+            .host
+            .tab_ime_needs_dispatch(tid, ime)
+        {
+            return false;
+        }
         app.workspace_panes.browser.host.embed_ime(tid, ime)
     }
 }
@@ -400,11 +414,20 @@ pub fn engine_version(app: &App) -> u64 {
 
 /// Version hash for `Dep::Embed(plugin, id)`.
 pub fn version(app: &App, plugin: &str, id: &str) -> u64 {
-    app.kernel
-        .slots
-        .get(&EMBEDS)
-        .get_owned(plugin, id)
-        .map_or(0, |e| e.phase.version_hash())
+    let Some(entry) = app.kernel.slots.get(&EMBEDS).get_owned(plugin, id) else {
+        return 0;
+    };
+    let base = entry.phase.version_hash();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(tab_id) = entry.phase.tab_id() {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        let key = format!("plugin-embed-{id}");
+        let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
+        (base, host.surface_ime_stamp(&key, tab_id)).hash(&mut h);
+        return h.finish();
+    }
+    base
 }
 
 /// Whether `plugin` currently has any embed entries.

@@ -11,6 +11,7 @@ pub mod list;
 pub mod migrate;
 pub mod model;
 mod row;
+mod row_actions;
 pub mod source;
 pub mod tabs;
 pub mod view_model;
@@ -18,13 +19,13 @@ pub mod view_model;
 use std::collections::{HashMap, HashSet};
 
 use opencode_feature_settings::row_layout::RowLayout;
-use opencode_kernel::{Feature, KernelBuilder, OverlayRegistration, Slot};
+use opencode_kernel::{EscapeLayer, Feature, KernelBuilder, OverlayRegistration, Slot};
 
 use crate::App;
 
 pub(crate) static NEW_NAV: Slot<NavState> = Slot::new();
 
-type CellVer = (u32, u64);
+type CellVer = (u64, u64);
 
 #[derive(PartialEq, Eq)]
 struct NavCacheStamp {
@@ -83,6 +84,7 @@ pub struct NavState {
     pub groups: groups::Store,
     pub collapsed: HashSet<String>,
     pub expanded: HashMap<String, usize>,
+    pub expanded_subagents: HashSet<String>,
     pub layout_editor: Option<RowLayout>,
     pub last_auto_archive: f64,
     pub(crate) session_cache: std::cell::RefCell<source::SessionCache>,
@@ -105,6 +107,7 @@ fn focus_in_panes(tx: &rune::Tx) -> bool {
             || f.starts_with("nav-draft-")
             || f.starts_with("nav-sec-hdr-")
             || f.starts_with("nav-more-")
+            || f.starts_with("nav-sub-more-")
     })
 }
 
@@ -131,32 +134,48 @@ impl Feature<App> for NewNavigationFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(layout_editor::OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     layout_editor::view(s, p, cx)
                 })
                 .with_dismiss(layout_editor::close),
         );
+        builder.register_escape_layer(EscapeLayer::<App>::new(
+            "escape.new_nav_group_rename",
+            crate::overlays::escape_band::CHROME,
+            groups::is_renaming,
+            |s, _, tx| {
+                groups::cancel_rename(s);
+                tx.instant();
+                tx.blur();
+            },
+        ));
         builder.schedule(crate::tick::stage::REACT_SHELL, "new_navigation.poll", |s, now, tx| {
             let mut changed = false;
             if !tx.input_waiting()
                 && let DeferredFocus::Row(key) = std::mem::take(&mut *state(s).deferred_focus.borrow_mut())
             {
-                if focus_in_panes(tx) && !s.composer.focused && !s.settings_open() && !s.popup.is_open() {
+                if focus_in_panes(tx)
+                    && !groups::is_renaming(s)
+                    && !s.composer.focused
+                    && !s.settings_open()
+                    && !s.popup.is_open()
+                {
                     tx.focus(key, true);
                     changed = true;
                 }
             }
+            changed |= groups::poll_rename(s, tx);
             changed | archive::poll(s, now, tx)
         });
     }
 }
 
-fn tracked<T>(t: &rune::Tracked<T>) -> (u32, u64) {
+fn tracked<T>(t: &rune::Tracked<T>) -> (u64, u64) {
     let _ = &**t;
     (rune::Tracked::id(t), rune::Tracked::version(t))
 }
 
-fn slot<T: 'static>(s: &App, k: &'static Slot<T>) -> (u32, u64) {
+fn slot<T: 'static>(s: &App, k: &'static Slot<T>) -> (u64, u64) {
     let _ = s.kernel.slots.get(k);
     (s.kernel.slots.cell_id(k), s.kernel.slots.version(k))
 }
@@ -178,7 +197,7 @@ pub fn cached_view(s: &App) -> (std::rc::Rc<view_model::ViewInput>, std::rc::Rc<
     ]);
     let stamp = NavCacheStamp {
         source: tracked(&s.source),
-        sessions: tracked(&s.sessions),
+        sessions: crate::session_cost::sessions_structural_version(s),
         projects: tracked(&s.projects),
         running: tracked(&s.running),
         requests: tracked(&s.requests),

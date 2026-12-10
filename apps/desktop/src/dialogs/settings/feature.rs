@@ -215,7 +215,7 @@ impl Feature<App> for SettingsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(ABOUT_NOTICES_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     pages::about::notices_dialog(s, p, cx)
                 })
                 .above(crate::terminal::PASTE_OVERLAY_ID)
@@ -227,7 +227,7 @@ impl Feature<App> for SettingsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(WORKTREE_DELETE_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     pages::worktrees::dialog(s, p, cx)
                 })
                 .above(crate::terminal::PASTE_OVERLAY_ID)
@@ -252,10 +252,7 @@ impl Feature<App> for SettingsFeature {
         );
         builder.register_overlay(
             OverlayRegistration::<App>::new(GO_USAGE_OVERLAY_ID)
-                .with_render(crate::overlays::layer::CHROME_POPUP, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
-                    pages::go_usage::overlay(s, p, cx)
-                })
+                // Rendered inline from `pages::go_usage::trigger` via `El::portal(POPOVERS, ...)`.
                 .with_key_in(crate::overlays::key_band::POPUP, |s, ev, tx| pages::go_usage::key(s, ev, tx))
                 .with_dismiss(|s, tx| {
                     tx.instant();
@@ -264,10 +261,7 @@ impl Feature<App> for SettingsFeature {
         );
         builder.register_overlay(
             OverlayRegistration::<App>::new(THEME_PICKER_OVERLAY_ID)
-                .with_render(crate::overlays::layer::CHROME_POPUP, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
-                    pages::theme_picker::overlay(s, p, cx)
-                })
+                // Rendered inline from `pages::theme_picker::trigger` via `El::portal(POPOVERS, ...)`.
                 .with_key_in(crate::overlays::key_band::POPUP, |s, ev, tx| pages::theme_picker::key(s, ev, tx))
                 .with_dismiss(|s, tx| {
                     tx.instant();
@@ -278,7 +272,7 @@ impl Feature<App> for SettingsFeature {
             OverlayRegistration::<App>::new(PROVIDER_REMOVAL_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
                     if s.settings_open() {
-                        let p = crate::palette::pal(s.dark(cx));
+                        let p = &crate::palette::pal(s.dark(cx));
                         pages::providers::confirmation(s, p, cx)
                     } else {
                         Vec::new()
@@ -299,6 +293,7 @@ impl Feature<App> for SettingsFeature {
         builder.schedule(stage::REACT_STATUS, "settings.project", |s, _, tx| pages::project::poll(s, tx));
         builder.schedule(stage::REACT_STATUS, "settings.about", |s, now, tx| pages::about::poll(s, now, tx));
         builder.schedule(stage::REACT_STATUS, "settings.theme_picker", |s, now, tx| pages::theme_picker::poll(s, now, tx));
+        builder.schedule(stage::REACT_STATUS, "settings.secrets", |s, _, tx| pages::secrets::poll(s, tx));
         // Precaution: shares `SETTINGS_PAGES.project` with `settings.project`.
         builder.schedule(stage::REACT_STATUS, "settings.projects", |s, _, _| pages::projects::poll(s)).after("settings.project");
     }

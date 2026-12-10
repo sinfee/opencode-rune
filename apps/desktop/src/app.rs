@@ -7,8 +7,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use opencode_kit::client::{DEFAULT_SERVER, Incoming, Request, Server, Write};
 use opencode_kit::model::{Inbox, Pending, Project, SessionInfo, Transcript};
 use opencode_kit::servers::ServerKey;
-use rune::{KeyEvent, TextEdit, Tx, Waker};
-use serde_json::Value;
+use rune::{KeyEvent, TextEdit, Tracked, Tx, Waker};
 
 use crate::pickers::PickerHost as _;
 use crate::shell::app_state::{
@@ -315,16 +314,45 @@ impl App {
         Self::new_window(if harness_writes() { windows::first_saved() } else { windows::Window::unsaved() })
     }
 
-    /// `new`, for window `window`: its own tabs and page.
-    pub(crate) fn new_window(window: windows::Window) -> App {
+    /// Initializes an unsaved built-in fixture world on the live `streaming` scene for the
+    /// opt-in zero-backend browser playground (`opencode-web --features playground`).
+    #[cfg(all(target_arch = "wasm32", feature = "web-preview"))]
+    pub(crate) fn new_preview() -> App {
         rune::marks::mark("state.load");
-        let mut app = telemetry::startup("launch.load", || Self::load(window));
+        let mut app = Self::empty();
+        *app.window = windows::Window::unsaved();
+        app.load_fixture(FIXTURE);
+        crate::stories::scenes::streaming_scene(&mut app);
         appearance::apply_args(&mut app);
         if let Some(layout) = arg("--tab-layout") {
             app.settings.tab_layout = layout_state::TabLayout::parse(Some(&layout));
             *app.layout = layout_state::Shell::at_rest(app.settings.effective_tab_layout());
         }
         app.apply_appearance();
+        knobs::pull_settings(&mut app);
+        if let Some(name) = arg("--preset") {
+            knobs::apply_preset(&mut app, &name);
+        }
+        knobs::mark_synced(&app);
+        session_view::scroller::set_device_scale(windows::view_scale(&app));
+        rune::marks::mark("state.restored");
+        app
+    }
+
+    /// `new`, for window `window`: its own tabs and page.
+    pub(crate) fn new_window(window: windows::Window) -> App {
+        rune::marks::mark("state.load");
+        let mut app = telemetry::startup("launch.load", || Self::load(window));
+        if app.persists() {
+            knobs::restore(&mut app);
+        }
+        appearance::apply_args(&mut app);
+        if let Some(layout) = arg("--tab-layout") {
+            app.settings.tab_layout = layout_state::TabLayout::parse(Some(&layout));
+            *app.layout = layout_state::Shell::at_rest(app.settings.effective_tab_layout());
+        }
+        app.apply_appearance();
+        knobs::pull_settings(&mut app);
         if let Some(name) = arg("--preset") {
             knobs::apply_preset(&mut app, &name);
         }
@@ -334,13 +362,14 @@ impl App {
         for pair in all.iter().zip(all.iter().skip(1)).filter(|(k, _)| *k == "--knob").map(|(_, v)| v) {
             knobs::apply_arg(&mut app, pair);
         }
+        knobs::mark_synced(&app);
         session_view::scroller::set_device_scale(windows::view_scale(&app));
         rune::marks::mark("state.restored");
         app
     }
 
     pub(crate) fn load_fixture(&mut self, src: &str) {
-        let v: Value = serde_json::from_str(src).unwrap_or_else(|e| panic!("fixture JSON: {e}"));
+        let (v, transcripts) = opencode_kit::model::parse_fixture_json(src).unwrap_or_else(|e| panic!("fixture JSON: {e}"));
         self.composer_ext.pickers.load(&v);
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).load(&v);
         self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.load_fixture(slash::commands(&v["commands"]));
@@ -348,11 +377,8 @@ impl App {
         *self.now_ms = *self.fixture_run.base_ms;
         *self.projects = opencode_kit::model::parse_projects(&v["projects"]);
         *self.sessions = opencode_kit::model::parse_sessions(&v["sessions"]);
-        if let Some(map) = v["messages"].as_object() {
-            for (id, list) in map {
-                let msgs = opencode_kit::model::parse_messages(&serde_json::json!({ "data": list }));
-                self.transcripts.insert(id.clone(), Transcript { session: id.clone(), messages: msgs });
-            }
+        for (id, messages) in transcripts {
+            self.transcripts.insert(id.clone(), Transcript::new(id, messages));
         }
         let ids: Vec<String> = v["tabs"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_owned)).collect();
         *self.tabs = ids.iter().map(|id| Tab::session(id.clone(), "", "")).collect();
@@ -445,6 +471,7 @@ impl App {
         }
         *self.kernel.slots.get_mut(&prompt_history::PROMPTS) = prompt_history::PromptHistory::load(attended());
         self.composer_ext.pickers.prefs = model_prefs::load();
+        self.composer_ext.pickers.presets_store = model_prefs::load_presets();
         crate::pickers::saved::restore(self);
         if !is_settings {
             telemetry::startup("launch.restore_ui", || self.restore_ui(&doc, &server.base));
@@ -468,6 +495,21 @@ impl App {
         crate::location_missing::restore(self);
         if !is_settings {
             tabs::navigation_switch::sync(self, &mut Tx::default());
+        }
+        if let Route::Session { server: ref srv, ref id } = *self.route
+            && !srv.is_sidecar()
+            && Tracked::untracked(&self.launch).cold_transcripts.contains_key(id)
+            && let Some(t) = Tracked::untracked(&self.transcripts).get(id).cloned()
+        {
+            let id = id.clone();
+            self.transcript_edits.remove(&mut self.transcripts, &id);
+            windows::peer::in_turn(self, |s| {
+                if s.transcripts.contains_key(&id) {
+                    s.launch.cold_transcripts.remove(&id);
+                } else {
+                    s.transcript_edits.edit_or_insert(&mut s.transcripts, &id, |dst, _| { *dst = t; (Some(0), ()) });
+                }
+            });
         }
         *self.diag.status = self.live_status();
         self.resume_settings_page();
@@ -550,41 +592,77 @@ impl App {
     /// reader's cache, and the images only those held. A session opened again is read again,
     /// as one opened for the first time is. Nothing on screen changes.
     pub(crate) fn rest(s: &mut App, tx: &mut rune::Tx) -> bool {
+        s.flush_pending_placement(tx);
         s.hibernate_orphaned_browser_tabs();
         crate::shell::memory_reclaim::rest_all(s, tx)
     }
 
+    /// `App::on_active_trim`: bounded periodic sweep on Rune's 30 s sustained active drawing
+    /// schedule (`RestEffect::TrimUnused`, zero idle wakeups). Returns `false` (no redraw).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool {
+        crate::shell::memory_reclaim::active_trim(s, tx)
+    }
+
     /// `id` and its loaded parents, up to 32 steps.
     pub(crate) fn ancestors<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
-        std::iter::successors(Some(id), |cur| self.session(cur)?.parent.as_deref()).take(33)
+        std::iter::successors(Some(id), |cur| self.session_untracked(cur)?.parent.as_deref()).take(33)
     }
 
     /// The first session in `id`'s parent chain (itself included) that isn't loaded, so a
     /// running subagent can be traced to its tab.
     pub(crate) fn missing_ancestor(&self, id: &str) -> Option<String> {
-        self.ancestors(id).take(32).last().filter(|cur| self.session(cur).is_none()).map(str::to_owned)
+        self.ancestors(id).take(32).last().filter(|cur| self.session_untracked(cur).is_none()).map(str::to_owned)
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> {
-        if self.sessions.len() >= session_catalog::THRESHOLD {
-            return self
-                .kernel
-                .slots
-                .untracked(&session_catalog::CATALOG)
-                .lookup_index(&self.sessions, id)
-                .map(|i| &self.sessions[i]);
+        let _ = &*self.sessions;
+        self.session_untracked(id)
+    }
+
+    pub fn session_untracked(&self, id: &str) -> Option<&SessionInfo> {
+        let sessions = Tracked::untracked(&self.sessions);
+        if sessions.len() >= session_catalog::THRESHOLD {
+            return self.kernel.slots.untracked(&session_catalog::CATALOG).lookup_index_untracked(&self.sessions, id, crate::session_cost::sessions_catalog_epochs(self)).map(|i| &sessions[i]);
         }
-        self.sessions.iter().find(|s| s.id == id)
+        sessions.iter().find(|s| s.id == id)
     }
 
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
 
-    /// Whether `id`'s inbox has queued/steered prompts or a pending compaction waiting to run
-    /// (matches official `sessionBusy`: `packages/app/src/shell/layout/project-avatar-state.ts:109-114`).
+    /// Whether `id`'s inbox has steered prompts or a pending compaction waiting to run.
+    /// Parked `Delivery::Queue` items sit in the queue tray without keeping the session or
+    /// timeline busy (`packages/app/src/session/composer/adapter.ts:38`,
+    /// `packages/app/src/session/timeline/controller.tsx:217`).
     pub(crate) fn inbox_busy(&self, id: &str) -> bool {
-        self.inboxes.get(id).is_some_and(|i| !i.items.is_empty() || i.compaction.is_some())
+        self.inboxes.get(id).is_some_and(|i| i.steering().next().is_some() || i.compaction.is_some())
+    }
+
+    /// Whether `id`'s own server execution is active (`packages/client/src/solid/data.ts`,
+    /// `data.session.status(id) === "running"`), excluding undelivered local inbox prompts and
+    /// child sub-agents so completed historical turns never re-enter live step mode when a new
+    /// prompt or steer is queued.
+    pub fn session_executing(&self, id: &str) -> bool {
+        if self.stops.pending(id) || self.stops.has(id) {
+            return false;
+        }
+        if self.running.contains(id) {
+            return true;
+        }
+        if !self.live() || !self.stops.active_sync.synced() {
+            return rune::Tracked::untracked(&self.transcripts)
+                .get(id)
+                .is_some_and(|t| {
+                    matches!(
+                        self.last_settled_message(t),
+                        Some(opencode_kit::model::Message::Assistant(a))
+                            if (a.completed.is_none() && !a.has_error()) || a.retry().is_some()
+                    )
+                });
+        }
+        false
     }
 
     fn last_settled_message<'a>(&self, t: &'a Transcript) -> Option<&'a opencode_kit::model::Message> {
@@ -601,7 +679,7 @@ impl App {
     /// completed nor errored.
     pub(crate) fn transcript_unsettled(&self, t: &Transcript) -> bool {
         matches!(self.last_settled_message(t), Some(opencode_kit::model::Message::User { .. }))
-            || matches!(self.last_settled_message(t), Some(opencode_kit::model::Message::Assistant(a)) if a.completed.is_none() && a.error.is_none())
+            || matches!(self.last_settled_message(t), Some(opencode_kit::model::Message::Assistant(a)) if a.completed.is_none() && !a.has_error())
     }
 
     /// Whether session `id` itself is busy: running on the server, waiting on queued/steered
@@ -638,10 +716,21 @@ impl App {
         if self.stops.pending(id) {
             return false;
         }
+        if !self.running.is_empty() && self.running.iter().any(|x| x != id && self.descends(x, id)) {
+            return true;
+        }
+        if !self.inboxes.is_empty()
+            && self.inboxes.iter().any(|(x, inbox)| {
+                x != id && (inbox.steering().next().is_some() || inbox.compaction.is_some()) && self.descends(x, id)
+            })
+        {
+            return true;
+        }
+        if !self.pending.iter().any(|p| matches!(p, Pending::Permission { .. })) {
+            return false;
+        }
         let root = self.root_of(id);
-        self.running.iter().any(|x| x != id && self.descends(x, id))
-            || self.inboxes.iter().any(|(x, inbox)| x != id && (!inbox.items.is_empty() || inbox.compaction.is_some()) && self.descends(x, id))
-            || self.pending.iter().any(|p| matches!(p, Pending::Permission { .. }) && self.root_of(p.session()) == root)
+        self.pending.iter().any(|p| matches!(p, Pending::Permission { .. }) && self.root_of(p.session()) == root)
     }
 
     /// The composer's own session, as Desktop's session status (`sessionBusy` for `id`, plus

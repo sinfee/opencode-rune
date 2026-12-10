@@ -5,9 +5,9 @@
 //! - **Reads come from memory.** [`Storage::open`] hydrates what the first frame draws in one
 //!   read transaction; everything else loads on the storage thread when asked ([`Lookup::Pending`]).
 //! - **Writes go behind.** A write updates memory at once and queues a row: `state` and window
-//!   frames coalesce for 250 ms, documents for 500 ms (Desktop's `WriteBehind`,
-//!   [`machine::write_behind`]). Outbox rows and plugin enable/trust are Tier 0: committed with
-//!   `synchronous = FULL` before their callback runs.
+//!   frames coalesce for 2 s, documents, previews and caches for 5 s (Desktop's `WriteBehind`,
+//!   [`machine::write_behind`]). Outbox admission/updates and plugin enable/trust are Tier 0:
+//!   committed with `synchronous = FULL` before their callback runs.
 //! - **Flush hooks** ([`Storage::flush`]) land every queued row on hide, close, quit, session
 //!   end and update restart; a flush with nothing queued touches nothing.
 
@@ -179,6 +179,9 @@ pub fn is_lazy_plugin_namespace(name: &str) -> bool {
 /// plugin value its plugin slice may carry (any session's: which sessions show changes too).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn in_boot_record(name: &str, key: &str) -> bool {
+    if name.starts_with("opencode.window.") {
+        return !boot_packet::LAZY_KEYS.contains(&key);
+    }
     is_boot_namespace(name)
         || (name.starts_with("plugin.")
             && !is_lazy_plugin_namespace(name)
@@ -226,6 +229,7 @@ pub(crate) enum Cmd {
         value: Option<Arc<str>>,
         #[cfg(not(target_arch = "wasm32"))]
         rev: u64,
+        seq: u64,
     },
     Blob { id: String, data: Arc<[u8]> },
     Window { id: String, frame: Option<WindowFrame> },
@@ -238,9 +242,12 @@ pub(crate) enum Cmd {
     Preview { server: String, session: String, value: Option<(i64, Arc<[u8]>)> },
     GetPreview { server: String, session: String, done: PreviewRead },
     Cache { key: String, value: Option<(i64, Arc<[u8]>)> },
-    GetCache { key: String, version: i64, done: Box<dyn FnOnce(Option<Vec<u8>>) + Send> },
+    GetCache { key: String, min_version: i64, max_version: i64, done: Box<dyn FnOnce(Option<Vec<u8>>) + Send> },
     /// Commit the state, document and window rows set so far at the storage thread's next turn.
     CommitSoon,
+    /// Release SQLite's idle page-cache memory without starting a parked writer thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    ShrinkMemory,
 }
 
 pub(crate) const BUFFER_STATE: u8 = 1;
@@ -343,6 +350,35 @@ impl Storage {
         self.inner.backend.close()
     }
 
+    /// Non-blocking approximate heap bytes held in the in-memory read cache (`0` if contended).
+    pub fn cache_estimated_bytes(&self) -> usize {
+        self.inner.cache.try_lock().map_or(0, |c| c.estimated_bytes())
+    }
+
+    /// Evicts clean, delivered `Doc::Present` entries back to `Doc::Stored`, drops empty
+    /// forgotten window namespaces, shrinks over-allocated maps, and asynchronously asks a running
+    /// SQLite writer thread to release idle page-cache memory. Never downgrades loaded state
+    /// namespaces and never blocks on SQLite or cache contention.
+    pub fn trim_cold(&self) -> usize {
+        let evict_docs = self.inner.backend.evictable();
+        let freed = self.inner.cache.try_lock().map_or(0, |mut c| c.trim_cold(evict_docs));
+        if evict_docs {
+            self.inner.backend.shrink_memory();
+        }
+        freed
+    }
+
+    pub(crate) fn tracks_dirty_docs(&self) -> bool {
+        self.inner.backend.tracks_dirty_docs()
+    }
+
+    /// Approximate SQLite memory usage in bytes: exact `sqlite3_memory_used()` when
+    /// `count_sqlite_memory()` is active on native, otherwise a non-blocking pragma-derived
+    /// page-cache estimate (`0` for in-memory or `wasm32` storage).
+    pub fn sqlite_memory_bytes(&self) -> usize {
+        self.inner.backend.sqlite_memory_bytes()
+    }
+
     pub(crate) fn cache(&self) -> MutexGuard<'_, cache::Cache> {
         self.inner.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -369,4 +405,12 @@ pub fn with_storage(op: StorageOp) {
     if let Some(run) = RUNNER.get() {
         run(op);
     }
+}
+
+/// Evicts cold non-boot namespaces and clean hydrated documents from the host's storage read cache
+/// via the registered storage runner (no-op if not configured or in-memory).
+pub fn trim_cold() {
+    with_storage(Box::new(|s| {
+        let _ = s.trim_cold();
+    }));
 }

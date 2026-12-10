@@ -40,12 +40,39 @@ pub(crate) fn default_server() -> String {
     }
 }
 
+/// Whether launch targeted an explicit server (`--server` or `OPENCODE_SERVER_URL`).
+pub fn has_explicit_server() -> bool {
+    if explicit_server().is_some() {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        !browser_policy::local_only() && std::env::var_os("OPENCODE_SERVER_URL")
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 /// A server added by address.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Server {
     pub url: String,
     pub password: Option<String>,
     pub name: Option<String>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("url", &self.url)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 impl Server {
@@ -111,6 +138,15 @@ pub fn health(url: &str) -> Option<Health> {
     with(|r| r.health.get(url).copied())
 }
 
+/// Borrows the saved server at `url` and its last health without cloning every server's credentials.
+pub(super) fn find_with_health<R>(url: &str, f: impl FnOnce(&Server, Option<Health>) -> R) -> Option<R> {
+    with(|r| {
+        let server = r.list.iter().find(|x| x.url == url)?;
+        let health = r.health.get(url).copied();
+        Some(f(server, health))
+    })
+}
+
 /// The saved list: Desktop's global `server.list`, each `{type: "http", http: {url, password}, displayName}`.
 fn load() -> Vec<Server> {
     let Some(v) = crate::storage::json("opencode.global.dat", "server") else { return Vec::new() };
@@ -156,8 +192,12 @@ pub fn check(url: &str, password: Option<&str>, timeout: Duration) -> Health {
     }) {
         return Health::Unreachable;
     }
-    let http = opencode_kit::servers::HttpBase { url: url.to_owned(), password: password.map(str::to_owned) };
-    match info(&http, timeout) {
+    let mut http = opencode_kit::servers::HttpBase { url: url.to_owned(), password: password.map(str::to_owned) };
+    let res = info(&http, timeout);
+    if let Some(pw) = http.password.as_mut() {
+        machine::wipe_string(pw);
+    }
+    match res {
         Ok(_) => Health::Healthy,
         Err(RequestError::Status(401)) => Health::Unauthorized,
         Err(_) => Health::Unreachable,
@@ -170,10 +210,19 @@ pub fn add(s: &mut App, server: machine::Saved) {
         return;
     }
     let Some(url) = pairing::normalize(&server.http.url) else { return };
-    let entry = Server { url: url.clone(), password: server.http.password, name: server.name };
+    let entry = Server {
+        url: url.clone(),
+        password: server.http.password.as_ref().map(|pw| pw.expose_secret(str::to_owned)),
+        name: server.name,
+    };
     with(|r| {
         match r.list.iter_mut().find(|x| x.url == url) {
-            Some(x) => *x = entry,
+            Some(x) => {
+                if let Some(pw) = x.password.as_mut() {
+                    machine::wipe_string(pw);
+                }
+                *x = entry;
+            }
             None => r.list.push(entry),
         }
         r.health.remove(&url);

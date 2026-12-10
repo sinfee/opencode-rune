@@ -4,14 +4,14 @@
 //! metadata stub needed for `open_page` freshness checks and `schedule_history`.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use opencode_kit::model::Message;
 
 use super::{Key, Page};
 
 /// Maximum metadata stubs (including `Loaded` + `Adopted`) retained so warm tab switches across
-/// many open tabs preserve `(key, explicit_open, cursor, stubs)` freshness without duplicating data.
+/// many open tabs preserve `(epoch, key, explicit_open, cursor, stubs)` freshness without duplicating data.
 pub(super) const META_ENTRIES: usize = 32;
 
 pub(super) enum ReadyEntry {
@@ -56,6 +56,7 @@ pub(super) fn meta_stub(page: &Page) -> Arc<Page> {
     read.prepared.clear();
     read.prepared.shrink_to_fit();
     Arc::new(Page {
+        epoch: page.epoch,
         explicit_open: page.explicit_open,
         key: page.key.clone(),
         messages: Vec::new(),
@@ -74,6 +75,7 @@ pub(super) fn should_store(ready: &VecDeque<ReadyEntry>, page: &Page) -> bool {
     ready.iter().all(|e| {
         let p = e.page();
         p.key.id != page.key.id
+            || p.epoch < page.epoch
             || (p.key.updated <= page.key.updated && (page.explicit_open || !p.explicit_open))
     })
 }
@@ -132,7 +134,7 @@ pub(super) fn adopt_arc(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) {
         return;
     }
     if let Some(existing) = ready.iter_mut().find(|e| e.page().key.id == page.key.id) {
-        let same_stub = matches!(existing, ReadyEntry::Adopted(s) if s.key == page.key && s.explicit_open == page.explicit_open && s.cursor == page.cursor);
+        let same_stub = matches!(existing, ReadyEntry::Adopted(s) if s.epoch == page.epoch && s.key == page.key && s.explicit_open == page.explicit_open && s.cursor == page.cursor);
         if !same_stub {
             *existing = ReadyEntry::Adopted(meta_stub(page));
         }
@@ -143,7 +145,13 @@ pub(super) fn adopt_arc(ready: &mut VecDeque<ReadyEntry>, page: &Arc<Page>) {
 }
 
 /// Takes a `Loaded` page out for `open_page`, demoting its cache slot to `Adopted` in place.
-pub(super) fn take_for_open(ready: &mut VecDeque<ReadyEntry>, id: &str) -> OpenCache {
+/// Records a weak marker in `taken_pending` when `strong_count > 1` so an undrained duplicate
+/// `Arc<Page>` in `pool.results` is skipped even if a newer read later replaces the stub.
+pub(super) fn take_for_open(
+    ready: &mut VecDeque<ReadyEntry>,
+    taken_pending: &mut Vec<Weak<Page>>,
+    id: &str,
+) -> OpenCache {
     let Some(at) = ready.iter().position(|e| e.page().key.id == id) else {
         return OpenCache::Miss;
     };
@@ -152,6 +160,10 @@ pub(super) fn take_for_open(ready: &mut VecDeque<ReadyEntry>, id: &str) -> OpenC
     };
     match entry {
         ReadyEntry::Loaded(page) => {
+            taken_pending.retain(|w| w.strong_count() > 0);
+            if Arc::strong_count(&page) > 1 {
+                taken_pending.push(Arc::downgrade(&page));
+            }
             ready.push_back(ReadyEntry::Adopted(meta_stub(&page)));
             OpenCache::Loaded(page)
         }
@@ -162,6 +174,27 @@ pub(super) fn take_for_open(ready: &mut VecDeque<ReadyEntry>, id: &str) -> OpenC
     }
 }
 
+/// Returns `true` once if `page` was already handed to `open_page` via `take_for_open` while
+/// this duplicate `Arc<Page>` waited in `pool.results`, pruning matched and dead weak markers.
+pub(super) fn consume_taken(taken_pending: &mut Vec<Weak<Page>>, page: &Arc<Page>) -> bool {
+    if taken_pending.is_empty() {
+        return false;
+    }
+    let ptr = Arc::as_ptr(page);
+    let mut matched = false;
+    taken_pending.retain(|w| {
+        if !matched && std::ptr::eq(w.as_ptr(), ptr) {
+            matched = true;
+            return false;
+        }
+        w.strong_count() > 0
+    });
+    if taken_pending.is_empty() && taken_pending.capacity() > 8 {
+        taken_pending.shrink_to(0);
+    }
+    matched
+}
+
 pub(super) fn peek(ready: &mut VecDeque<ReadyEntry>, id: &str) -> Option<Arc<Page>> {
     let at = ready.iter().position(|e| e.page().key.id == id)?;
     let entry = ready.remove(at)?;
@@ -170,10 +203,10 @@ pub(super) fn peek(ready: &mut VecDeque<ReadyEntry>, id: &str) -> Option<Arc<Pag
     Some(page)
 }
 
-/// Only matches `Loaded` entries so after `tab_hibernate` clears a transcript, hover/WARM
-/// prefetch can re-warm it rather than skipping on a metadata-only `Adopted` stub.
-pub(super) fn has_key(ready: &VecDeque<ReadyEntry>, key: &Key) -> bool {
-    ready.iter().any(|e| matches!(e, ReadyEntry::Loaded(p) if p.key == *key))
+/// Only matches current-epoch `Loaded` entries so after `tab_hibernate` clears a transcript or a
+/// stream blip bumps `epoch`, hover/WARM prefetch can re-warm it.
+pub(super) fn has_key(ready: &VecDeque<ReadyEntry>, key: &Key, epoch: u64) -> bool {
+    ready.iter().any(|e| matches!(e, ReadyEntry::Loaded(p) if p.epoch == epoch && p.key == *key))
 }
 
 pub(super) fn user_message_ids(ready: &VecDeque<ReadyEntry>) -> Vec<String> {
@@ -189,4 +222,22 @@ pub(super) fn user_message_ids(ready: &VecDeque<ReadyEntry>) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+impl super::State {
+    /// Non-blocking sum of un-adopted prefetched page bytes in `Pages::ready` (`0` if contended).
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let Some(pool) = &self.pool else {
+            return 0;
+        };
+        let Ok(guard) = pool.shared.try_lock() else {
+            return 0;
+        };
+        match &*guard {
+            super::QueueState::Running(q) => {
+                q.ready.iter().fold(0usize, |acc, e| acc.saturating_add(e.loaded_bytes()))
+            }
+            super::QueueState::Stopped => 0,
+        }
+    }
 }

@@ -73,6 +73,7 @@ pub fn composer_pill_style(
 ) -> impl Fn(&str) -> PillStyle + 'static {
     use opencode_kit::mention::has_image_ext;
     use opencode_kit::prompt::{inline_attachment_key, path_attachment_key};
+    let mut dirs = std::collections::HashSet::new();
     let mut images = std::collections::HashSet::new();
     for f in inline {
         if f.mime.starts_with("image/") || has_image_ext(&f.name) {
@@ -80,12 +81,15 @@ pub fn composer_pill_style(
         }
     }
     for f in paths {
-        if f.mime.starts_with("image/") || has_image_ext(&f.name) || has_image_ext(&f.path) {
+        if f.mime == opencode_kit::prompt::DIRECTORY_MIME {
+            dirs.insert(path_attachment_key(&f.path));
+        } else if f.mime.starts_with("image/") || has_image_ext(&f.name) || has_image_ext(&f.path) {
             images.insert(path_attachment_key(&f.path));
         }
     }
     for (r, id) in edit.pills() {
         if let Some(key) = id.strip_prefix("attachment:")
+            && !dirs.contains(key)
             && edit.text.get(r).is_some_and(has_image_ext)
         {
             images.insert(key.to_owned());
@@ -93,10 +97,10 @@ pub fn composer_pill_style(
     }
     let p = *p;
     move |id: &str| {
-        let kind = if id.strip_prefix("attachment:").is_some_and(|k| images.contains(k)) {
-            Some(MentionKind::Image)
-        } else {
-            mention_kind_of(id)
+        let kind = match id.strip_prefix("attachment:") {
+            Some(k) if dirs.contains(k) => Some(MentionKind::Directory),
+            Some(k) if images.contains(k) => Some(MentionKind::Image),
+            _ => mention_kind_of(id),
         };
         kind.map_or_else(PillStyle::new, |k| mention_style(&p, k))
     }
@@ -168,14 +172,7 @@ pub fn bubble_badges<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str, ink:
 // Quote cards
 
 pub fn quote_preview(text: &str) -> String {
-    one_line(&text.chars().take(PREVIEW).collect::<String>())
-}
-
-/// A card's line as Desktop's `white-space: nowrap` draws it: every run of spaces and line
-/// breaks one space. A one-line text keeps its hard breaks, so a quote of two paragraphs
-/// would stack three lines in its 14 pt row, over the line above it.
-fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    crate::tools::plain::one_line(&text.chars().take(PREVIEW).collect::<String>())
 }
 
 
@@ -218,7 +215,7 @@ fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: 
         Some("select-element") => &rune_theme_opencode::icons::SELECT_ELEMENT,
         _ => &rune_theme_opencode::icons::GLOBE,
     };
-    let title = text(one_line(heading_raw)).key("title").font(CARD_TITLE).color(p.text).truncate().w_full();
+    let title = text(crate::tools::plain::one_line(heading_raw)).key("title").font(CARD_TITLE).color(p.text).truncate().w_full();
     let subtitle = row()
         .key("subtitle")
         .w_full()
@@ -228,6 +225,15 @@ fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: 
         .min_w(0.0)
         .child(icon(glyph, 12.0).color(p.muted))
         .child(text(detail.to_owned()).font(CARD_SUBTITLE).color(p.muted).dir(rune::Direction::Ltr).truncate());
+    let tip = if !detail.is_empty() && detail != heading_raw {
+        format!("{heading_raw}\n{detail}")
+    } else {
+        heading_raw.to_owned()
+    };
+    comment_card_frame(p, active, wide, title, subtitle).help(tip).help_above()
+}
+
+fn comment_card_frame(p: &Pal, active: bool, wide: bool, title: El, subtitle: El) -> El {
     let c = col()
         .key("card")
         .padding(8.0)
@@ -237,13 +243,7 @@ fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: 
         .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
         .child(title)
         .child(subtitle);
-    let c = if wide { c.w_full() } else { c.w(160.0) };
-    let tip = if !detail.is_empty() && detail != heading_raw {
-        format!("{heading_raw}\n{detail}")
-    } else {
-        heading_raw.to_owned()
-    };
-    c.help(tip).help_above()
+    if wide { c.w_full() } else { c.w(160.0) }
 }
 
 /// `getFilenameTruncated`: a name over `max` characters keeps its extension after an ellipsis.
@@ -263,7 +263,7 @@ pub fn filename_truncated(path: &str, max: usize) -> String {
 }
 
 fn file_card(p: &Pal, f: &FileComment, active: bool, wide: bool) -> El {
-    let title = text(one_line(&f.comment)).key("title").font(CARD_TITLE).color(p.text).truncate().w_full();
+    let title = text(crate::tools::plain::one_line(&f.comment)).key("title").font(CARD_TITLE).color(p.text).truncate().w_full();
     let subtitle = row()
         .key("subtitle")
         .w_full()
@@ -274,17 +274,7 @@ fn file_card(p: &Pal, f: &FileComment, active: bool, wide: bool) -> El {
         .min_w(0.0)
         .child(icon(rune_theme_opencode::file_icons::file(&f.path), 12.0))
         .child(text(format!("{}{}", filename_truncated(&f.path, 14), f.lines_label())).font(CARD_SUBTITLE).color(p.muted).truncate());
-    let c = col()
-        .key("card")
-        .padding(8.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(if p.dark { p.hover } else { p.bg_base })
-        .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
-        .child(title)
-        .child(subtitle);
-    let c = if wide { c.w_full() } else { c.w(160.0) };
-    c.help(f.comment.clone()).help_above()
+    comment_card_frame(p, active, wide, title, subtitle).help(f.comment.clone()).help_above()
 }
 
 /// The icon of the source a quote came from (`source.icon`, an icon name of Desktop's). Ours
@@ -301,7 +291,7 @@ pub fn source_glyph(q: &Quote) -> Option<&'static Icon> {
 pub fn quote_card(p: &Pal, q: &Quote, hint: bool, active: bool, wide: bool) -> El {
     let comment = q.comment();
     let quote = quote_preview(&q.text);
-    let title = comment.map_or_else(|| quote.clone(), one_line);
+    let title = comment.map_or_else(|| quote.clone(), crate::tools::plain::one_line);
     // A quote from outside the timeline names its source (`comment-card.tsx:135-137`): the
     // source's icon in place of the quote glyph, and its label while there's no comment.
     let glyph: &Icon = source_glyph(q).unwrap_or(&OUTLINE_QUOTE);
@@ -332,24 +322,15 @@ pub fn quote_card(p: &Pal, q: &Quote, hint: bool, active: bool, wide: bool) -> E
     } else {
         subtitle = subtitle.child(line("quote-line", glyph, label, p.muted));
     }
-    let mut c = col()
-        .key("card")
-        .padding(8.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(if p.dark { p.hover } else { p.bg_base })
-        .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
-        .child(title)
-        .child(subtitle);
-    c = if wide { c.w_full() } else { c.w(160.0) };
+    let c = comment_card_frame(p, active, wide, title, subtitle);
     if comment.is_some() && !active { c.help(tip) } else { c }
 }
 
 /// A sent prompt's comment cards (`UserMessageComments`), when it has any; under its words. Where
 /// the host shows quotes inline (`TimelineHost::inline_quotes`), those instead.
-pub fn quotes_on_message<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str, pending: bool) -> Option<El> {
+pub fn quotes_on_message<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, pending: bool) -> Option<El> {
     if s.inline_quotes() {
-        return crate::user_quotes::view(s, p, id, pending);
+        return crate::user_quotes::view(s, p, session, id, pending);
     }
     let quotes = opencode_kit::model::user_comments(id);
     if quotes.is_empty() {
@@ -377,7 +358,7 @@ pub fn quotes_on_message<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str, 
                 .focus_inset(p)
                 .hover(p.hover)
                 .press(p.pressed)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     s.open_quote_more(id.clone());
                 })

@@ -35,6 +35,7 @@ Application code only. This repo has no automated tests of any kind, and none ge
   - `scripts/folder-shape.sh`: enforces prefix-family subfolders and folder breadth (`> 40` warn, `> 60` error).
   - `scripts/dialog-size.sh`: every dialog takes an `opencode_ui::dialog::DialogSize` preset (re-exported as `session_view::dialog::DialogSize`; `Normal` 480 × 368, `Large` 680 × 600, `XLarge` 880 × 680; `opencode_ui::widgets::{sized, sized_modal}`, re-exported as `crate::widgets` in `apps/desktop`), never its own width or height.
   - `scripts/tables-check.sh`: checks `apps/desktop/src/stories/order.rs` against `STORY_LIST`, `apps/desktop/src/shell/commands/order.rs` against registered built-in commands, `crates/opencode-i18n/locales/rune/*.json` coverage and unknown keys against `en.json`, and `cargo run -q -p opencode-plugin-spec -- --check` against `contract.json`.
+  - `scripts/guardrails/net-trust.mjs`: checks that every native HTTPS request and `wss://` socket trusts the OS root store via `crates/net-trust`, and that every `net_trust::agent_config*()` pairs with `net_trust::build_agent(...)` or `connector_for(...)` so default native TLS clients share one `Arc<rustls::ClientConfig>` (browser requests use browser trust; `features/updater/src/engine.rs` keeps a compiled-in roots retry fallback).
   - `scripts/guardrails/cursor-allow.mjs`: the pointer's cursor follows the official app element by element (the arrow on controls; another cursor only where official's source gives one). Every `.cursor(...)` call, text link (`.link`) and selectable text (`.selectable`) under `apps/`, `crates/` and `features/` is listed in `scripts/cursor-allow.txt` (`path | kind | count | the official line that justifies it`); a call that is not listed, a count that differs and a stale line all fail.
 - **Slow / compile checks (run separately):**
   - `scripts/clippy.sh`: zero clippy diagnostics (`-D warnings`) across the workspace and each feature set that compiles different code.
@@ -61,3 +62,26 @@ No implicit state machines. Any behaviour with modes or phases is an explicit st
   - Timers and async completions arrive as events.
 - **Official machines:** when the official app has a `*-machine.ts` for the same behaviour, match its states and transitions following the rule above.
 - **Touched code:** if you touch code that contains an implicit state machine, convert it in the same change.
+
+## Memory & performance guardrails
+
+Keep real OS private memory `<= 200 MB` active (`~100 MB` idle) across Windows `Private WS`, Linux `RssAnon`, and macOS `phys_footprint`. Never fake wins with `EmptyWorkingSet`, throttle interactive spinners/scroll/drag, evict open sidebar tabs into loading spinners (`0 ms` switch — pack and deduplicate instead), or detach live `workspace_panes.browser` panes before tab close. See [`docs/memory-and-performance.md`](docs/memory-and-performance.md) for per-subsystem invariants, `size_of` lock locations, and plugin dormancy contracts.
+
+- **OS allocators & Metal:**
+  - Windows uses `std::alloc::System` (`SegmentHeap`, `~1.25×` `Private WS`/heap vs `mimalloc` `~2.07×`); Linux keeps patched `mimalloc` v3.3 (never switch Linux to glibc `System` — `malloc_trim` pauses break 180 Hz frames; measure `RssAnon`, never `VmRSS`, and keep `.trim_c_heap_at_rest(true)` for off-UI C-library arenas); macOS uses `std::alloc::System` (`libmalloc`).
+  - Keep allocator choices aligned across all 7 manifests (`apps/desktop/src/main.rs`, `apps/desktop/Cargo.toml`, `apps/desktop-library/src/lib.rs`, `apps/desktop-library/Cargo.toml`, `apps/desktop/layers/base.rs`, `apps/desktop/layers/layers.txt`, `apps/desktop/scripts/layers.py`).
+  - Never add persistent `.backdrop_blur()` — on macOS Metal it flips `CAMetalLayer` to `framebufferOnly = false`, disables AFBC, and pins ~42–135 MiB AGX blit slabs (transient overlays only).
+- **Hot structs, caches & active sweeps:**
+  - Never loosen a 64-bit `const _: () = assert!(size_of::<T>() ...)` lock without measuring peak impact; box cold fields (`Option<Box<*Cold>>`), intern repeated strings, share `Arc` catalogs, and update `retained_bytes()` plus `apps/desktop/src/shell/perf/breakdown.rs`.
+  - Bound every cache and monotonic collection with `shrink_to` hysteresis, remove empty map keys when draining (e.g. `inboxes`), share `Server::agent` behind `Arc<OnceLock<...>>` (`crates/opencode-kit/src/client.rs`) with small `ureq` buffers, and run bounded periodic active sweeps (streaming/animating sessions rarely reach `App::on_rest`).
+- **Dormant plugin VMs & instant navigation:**
+  - Render persistent chrome natively and keep Command Palette/`/` zero-wake for bundled plugins so idle JS VMs stay asleep; never call full-panel `handle.Refresh()` on hover.
+  - Never debounce visible tab switching (`0 ms` on single tap and held repeats) — coalesce only invisible background HTTP/RPC side effects on rapid repeats and cancel abandoned foreground fetches on tab or server switches.
+- **Narrow stamps, `Tracked` isolation & `RetainedRegion`:**
+  - Gate per-frame systems (`working.sync`, `panels.poll`, `browser.poll`, `browser_rpc.poll`) on narrow structural stamps — never hash coarse `self.transcripts` or `self.sessions` per streaming token, and never poll synchronous `placement()` at 2 Hz on stationary windows (use `App::on_window_placement`).
+  - Read cross-session state via `Tracked::untracked`, key row stamps and resolvers on the displayed session (never `active_session_id()`), cap ambient decorative loops at `30 fps` (`AnimRate::DEFAULT_ICON_FPS` / `AMBIENT_FPS`), and restrict `RetainedRegion` to isolated high-frequency leaf islands (never wrap scroll/sticky/input containers).
+- **Pre-merge verification checklist** (for changes touching models, transcripts, caches, polls, GPU/surfaces, or plugins):
+  1. Run `scripts/guardrails.sh` (or `pwsh scripts/guardrails.ps1`), keeping `struct App <= 94` effective fields (`StateSlots`) and respecting the file-size caps in `## Working here`.
+  2. Confirm all 64-bit `size_of` locks hold, no hot struct gained unboxed cold fields, and every new or edited cache has a byte cap, active + rest eviction, and an export-time `breakdown.rs` entry (strictly separated from off-allocator rows and `memory.residency`).
+  3. Confirm zero unwanted `Tracked` invalidations or dormant VM wakes on hot paths, no persistent `.backdrop_blur()`, and no `RetainedRegion` wrapping scroll/sticky/input containers.
+  4. Compare OS-native private memory (`Private WS` on Windows, `RssAnon` on Linux, `phys_footprint` on macOS), `heapLive`, and `memory.breakdown` in `opencode-perf-*.json` (never `ReadProcessMemory` untouched non-heap/GPU spans on Windows), and verify rapid `Alt+Down` tab switching stays instant (`0 ms`) with zero stuck lanes or spinners.

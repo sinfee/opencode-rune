@@ -231,8 +231,8 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn is_cold_transcript(&self, _id: &str) -> bool { false }
     /// Whether session `id` is actively running on the server or waiting on queued/unsettled work.
     fn is_session_busy(&self, _id: &str) -> bool { false }
-    /// Records the session whose transcript was seeded from the cold boot preview.
-    fn set_cold_transcript(&mut self, _cold: Option<crate::ColdTranscript>) {}
+    /// Records a session whose transcript was seeded from a cold boot preview.
+    fn set_cold_transcript(&mut self, _cold: crate::ColdTranscript) {}
     /// Whether messages older than session `id`'s loaded ones are still to read from its server.
     fn more_above(&self, _id: &str) -> bool { false }
 
@@ -245,6 +245,9 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
 
     /// Loaded transcript for session `id`, if in memory.
     fn transcript(&self, _id: &str) -> Option<&Transcript> { None }
+    /// Session `id`'s loaded transcript version, which moves on every edit to it (a message that
+    /// isn't the last one included).
+    fn transcript_version(&self, _id: &str) -> Option<u64> { None }
     /// Whether session `id`'s transcript is already in memory.
     fn has_transcript(&self, id: &str) -> bool { self.transcript(id).is_some() }
     /// Inserts a decoded boot preview or offline copy transcript into memory.

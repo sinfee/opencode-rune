@@ -14,31 +14,31 @@ use std::ops::Range;
 
 use opencode_kit::model::{Message, Part, TextPhase, ToolStatus, Transcript};
 
-use super::lru::SessionLru;
+use super::lru::{OwnedSessionKey, SessionKey, SessionLru};
 use crate::TimelineHost;
-use crate::turns::codemode::hash_json;
 use crate::turns::{self, Step};
 
-/// Sessions kept in the thread-local cache (matches `projection::KEPT`).
-const KEPT: usize = 12;
+/// Sessions kept hot in the thread-local cache (matches `projection::KEPT`).
+const KEPT: usize = 8;
 /// Settled tool-part detail hashes kept per session, keyed by authoritative `Assistant::part_gen`.
 const PART_KEPT: usize = 256;
+const PART_REST_KEPT: usize = 64;
 
-struct SessionCache {
+pub(super) struct SessionCache {
     version: u64,
     edits: bool,
     script_diffs: bool,
     flatten_cm: bool,
     len: usize,
-    first_id: Option<String>,
-    last_id: Option<String>,
-    per_msg: Vec<Option<u64>>,
-    per_msg_detail: Vec<Option<u64>>,
-    part_detail: SessionLru<NonZeroU64, u64, PART_KEPT>,
+    pub(super) first_id: Option<String>,
+    pub(super) last_id: Option<String>,
+    pub(super) per_msg: Vec<Option<u64>>,
+    pub(super) per_msg_detail: Vec<Option<u64>>,
+    pub(super) part_detail: SessionLru<NonZeroU64, u64, PART_KEPT>,
     /// Cached summary range hash keyed by `(range.start, range.end, group) -> hash`.
-    ranges: HashMap<(usize, usize, bool), u64>,
+    pub(super) ranges: HashMap<(usize, usize, bool), u64>,
     /// Cached content-complete range hash keyed by `(range.start, range.end) -> hash`.
-    detail_ranges: HashMap<(usize, usize), u64>,
+    pub(super) detail_ranges: HashMap<(usize, usize), u64>,
 }
 
 impl SessionCache {
@@ -88,8 +88,8 @@ impl SessionCache {
         self.detail_ranges.retain(|&(_, end), _| end <= at);
         self.version = version;
         self.len = n;
-        sync_opt_str(&mut self.first_id, t.messages.first().map(Message::id));
-        sync_opt_str(&mut self.last_id, t.messages.last().map(Message::id));
+        super::lru::sync_opt_str(&mut self.first_id, t.messages.first().map(Message::id));
+        super::lru::sync_opt_str(&mut self.last_id, t.messages.last().map(Message::id));
     }
 
     fn same_shape(&self, t: &Transcript) -> bool {
@@ -100,57 +100,6 @@ impl SessionCache {
 
     fn get_range(&self, range: &Range<usize>, group: bool) -> Option<u64> {
         self.ranges.get(&(range.start, range.end, group)).copied()
-    }
-}
-
-#[derive(Clone)]
-struct OwnedSessionKey(u64, String);
-
-trait SessionKey {
-    fn parts(&self) -> (u64, &str);
-}
-
-impl SessionKey for OwnedSessionKey {
-    fn parts(&self) -> (u64, &str) { (self.0, &self.1) }
-}
-
-impl SessionKey for (u64, &str) {
-    fn parts(&self) -> (u64, &str) { *self }
-}
-
-impl PartialEq for OwnedSessionKey {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
-}
-
-impl Eq for OwnedSessionKey {}
-
-impl Hash for OwnedSessionKey {
-    fn hash<H: Hasher>(&self, state: &mut H) { self.parts().hash(state); }
-}
-
-impl<'a> std::borrow::Borrow<dyn SessionKey + 'a> for OwnedSessionKey {
-    fn borrow(&self) -> &(dyn SessionKey + 'a) { self }
-}
-
-impl PartialEq for dyn SessionKey + '_ {
-    fn eq(&self, other: &Self) -> bool { self.parts() == other.parts() }
-}
-
-impl Eq for dyn SessionKey + '_ {}
-
-impl Hash for dyn SessionKey + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) { self.parts().hash(state); }
-}
-
-fn sync_opt_str(slot: &mut Option<String>, next: Option<&str>) {
-    match (slot, next) {
-        (Some(cur), Some(val)) if cur == val => {}
-        (Some(cur), Some(val)) => {
-            cur.clear();
-            cur.push_str(val);
-        }
-        (slot, Some(val)) => *slot = Some(val.to_owned()),
-        (slot, None) => *slot = None,
     }
 }
 
@@ -208,11 +157,38 @@ fn with_entry<S: TimelineHost, R>(
         }
         return f(entry);
     }
+    super::lru::ensure_rest_hook();
     let entry = cache.insert_or_evict(
         OwnedSessionKey(source_id, t.session.clone()),
         SessionCache::new(version, edits, script_diffs, flatten_cm, t),
     );
     f(entry)
+}
+
+pub(super) fn rest_trim(kept: &[(u64, String)], full_rest: bool) {
+    CACHE.with(|cell| {
+        super::lru::trim_kept_sessions(cell, kept, |sc| {
+            if full_rest {
+                sc.part_detail.trim_to(PART_REST_KEPT);
+                if sc.ranges.capacity() > sc.ranges.len().max(8).saturating_mul(2) {
+                    sc.ranges.shrink_to(sc.ranges.len());
+                }
+                if sc.detail_ranges.capacity() > sc.detail_ranges.len().max(8).saturating_mul(2) {
+                    sc.detail_ranges.shrink_to(sc.detail_ranges.len());
+                }
+            }
+        });
+    });
+}
+
+pub(super) fn cache_bytes() -> usize {
+    CACHE.with(|cell| {
+        cell.try_borrow().map_or(0, |m| {
+            m.table_bytes().saturating_add(m.iter().fold(0usize, |acc, (k, sc)| {
+                acc.saturating_add(k.1.capacity()).saturating_add(super::tls::group_hash_entry_bytes(sc))
+            }))
+        })
+    })
 }
 
 /// Summary hash of the turn slice `range` of `t` for collapsed `c-*` groups, `Events`, and closed
@@ -228,7 +204,7 @@ pub(super) fn of<S: TimelineHost>(
 ) -> u64 {
     let edits = script_diffs && detail.placement(crate::detail::Category::Edit) != crate::detail::Placement::Hidden;
     let Some(version) = s.transcript_version(&t.session) else {
-        return hash_uncached(&t.messages[range], edits, group);
+        return hash_uncached(&t.messages[range], group);
     };
     CACHE.with_borrow_mut(|cache| {
         with_entry(cache, s, t, version, edits, script_diffs, flatten_cm, |entry| {
@@ -241,9 +217,9 @@ pub(super) fn of<S: TimelineHost>(
             for (rel, (slot, m)) in entry.per_msg[range.clone()].iter_mut().zip(&t.messages[range.clone()]).enumerate() {
                 let trailing_from = (!group).then(|| trailing_text_from(rel, last_tool)).flatten();
                 let mh = if has_trailing_text(m, trailing_from) {
-                    message_hash(m, edits, trailing_from)
+                    message_hash(m, trailing_from)
                 } else {
-                    *slot.get_or_insert_with(|| message_hash(m, edits, None))
+                    *slot.get_or_insert_with(|| message_hash(m, None))
                 };
                 mh.hash(&mut h);
             }
@@ -296,14 +272,14 @@ pub(super) fn detail_of<S: TimelineHost>(
 fn detail_part_hash(p: &Part) -> u64 {
     let mut h = DefaultHasher::new();
     match p {
-        Part::Tool { id, name, title, status, input, files, metadata } => {
-            (0u8, id, name, title, std::mem::discriminant(status), files.len()).hash(&mut h);
+        Part::Tool(t) => {
+            let files = t.files();
+            (0u8, &*t.id, &t.name, std::mem::discriminant(&t.status), files.len()).hash(&mut h);
             for f in files {
                 let inline = f.media.is_none().then(|| f.bytes.as_ptr() as usize);
                 (&f.mime, &f.name, &f.media, f.bytes.len(), inline).hash(&mut h);
             }
-            hash_json(input, &mut h);
-            hash_json(metadata, &mut h);
+            (t.payload.summary().input.input_hash, t.payload.summary().metadata_hash).hash(&mut h);
         }
         Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),
         Part::Text { text } => (2u8, text).hash(&mut h),
@@ -333,8 +309,8 @@ pub(super) fn hash_notice_kind(kind: &opencode_kit::model::NoticeKind, h: &mut i
         NoticeKind::Finished(Finished { agent, subagent, outcome, data, required, shell, child }) => {
             (agent, subagent, std::mem::discriminant(outcome), data, required, shell, child).hash(h);
         }
-        NoticeKind::Job { id, description, script, required } => {
-            (id, description, script.map(|o| std::mem::discriminant(&o)), required).hash(h);
+        NoticeKind::Job { id, description, script, required, body } => {
+            (id, description, script.map(|o| std::mem::discriminant(&o)), required, body).hash(h);
         }
         NoticeKind::Text(text) => text.hash(h),
     }
@@ -366,14 +342,14 @@ fn detail_assistant_hash(
     mut part_detail: Option<&mut SessionLru<NonZeroU64, u64, PART_KEPT>>,
     h: &mut impl Hasher,
 ) {
-    (&a.id, a.completed, &a.error, &a.text_phases, a.parts.len()).hash(h);
-    if let Some(f) = &a.failure {
+    (&a.id, a.completed, a.error(), a.text_phases(), a.parts.len()).hash(h);
+    if let Some(f) = a.failure() {
         (true, &f.kind, &f.message, f.retry_after_ms, &f.body).hash(h);
     } else {
         false.hash(h);
     }
     for (pi, p) in a.parts.iter().enumerate() {
-        let settled_tool = matches!(p, Part::Tool { status: ToolStatus::Completed | ToolStatus::Error, .. });
+        let settled_tool = matches!(p, Part::Tool(t) if matches!(t.status, ToolStatus::Completed | ToolStatus::Error));
         let ph = match (part_detail.as_deref_mut(), settled_tool.then(|| a.part_gen(pi)).flatten()) {
             (Some(pd), Some(stamp)) => *pd.get_or_insert_with(stamp, || detail_part_hash(p)).0,
             _ => detail_part_hash(p),
@@ -382,12 +358,12 @@ fn detail_assistant_hash(
     }
 }
 
-fn hash_uncached(messages: &[Message], edits: bool, group: bool) -> u64 {
+fn hash_uncached(messages: &[Message], group: bool) -> u64 {
     let last_tool = (!group).then(|| last_tool_in(messages)).flatten();
     let mut h = DefaultHasher::new();
     messages.len().hash(&mut h);
     for (rel, m) in messages.iter().enumerate() {
-        message_hash(m, edits, (!group).then(|| trailing_text_from(rel, last_tool)).flatten()).hash(&mut h);
+        message_hash(m, (!group).then(|| trailing_text_from(rel, last_tool)).flatten()).hash(&mut h);
     }
     h.finish()
 }
@@ -400,7 +376,7 @@ fn last_tool_in(messages: &[Message]) -> Option<(usize, usize)> {
             _ => None,
         };
         if let Some(a) = step
-            && let Some(pi) = a.parts.iter().rposition(|p| matches!(p, Part::Tool { .. }))
+            && let Some(pi) = a.parts.iter().rposition(|p| matches!(p, Part::Tool(_)))
         {
             return Some((mi, pi));
         }
@@ -431,7 +407,7 @@ fn has_trailing_text(m: &Message, trailing_from: Option<usize>) -> bool {
     })
 }
 
-fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
+fn message_hash(m: &Message, trailing_from: Option<usize>) -> u64 {
     let mut h = DefaultHasher::new();
     if let Message::Notice(n) = m {
         (3u8, &n.id).hash(&mut h);
@@ -443,66 +419,21 @@ fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
         _ => None,
     };
     if let Some(a) = step {
-        (&a.id, a.completed, a.parts.len(), &a.text_phases).hash(&mut h);
+        (&a.id, a.completed, a.parts.len(), a.text_phases()).hash(&mut h);
         for (pi, p) in a.parts.iter().enumerate() {
             match p {
-                Part::Tool { id, name, title, status, input, files, metadata } => {
-                    let call = crate::tools::Call { id, name, status, input, metadata };
-                    let empty_input = input.as_object().is_none_or(|o| o.is_empty());
-                    let out = opencode_kit::model::tool_output(status, metadata).unwrap_or("");
-                    let ob = out.as_bytes();
+                Part::Tool(t) => {
+                    let sum = t.payload.summary();
                     (
                         0u8,
-                        id,
-                        name,
-                        title,
-                        std::mem::discriminant(status),
-                        empty_input,
-                        crate::tools::path(input),
-                        files.len(),
-                        crate::tools::file_draws_card(&call),
-                        crate::tools::skill_name(&call),
+                        &*t.id,
+                        &t.name,
+                        std::mem::discriminant(&t.status),
+                        t.files().len(),
+                        sum.input.input_hash,
+                        sum.metadata_hash,
                     )
                         .hash(&mut h);
-                    (
-                        input["command"].as_str(),
-                        input["background"].as_bool(),
-                        metadata["shellID"].as_str(),
-                        metadata["error"].as_bool(),
-                        opencode_kit::model::tool_error(metadata).map(str::len),
-                        ob.len(),
-                        &ob[..ob.len().min(16)],
-                        &ob[ob.len().saturating_sub(16)..],
-                        metadata["status"].as_str(),
-                        metadata["exit"].as_i64(),
-                        metadata["loaded"].as_array().map(Vec::len),
-                        metadata["files"].as_array().map(|f| (f.len(), f.first().and_then(|x| x["file"].as_str()), f.get(1).and_then(|x| x["file"].as_str()))),
-                    )
-                        .hash(&mut h);
-                    if edits {
-                        crate::activity::rules::script_changes(name, status, metadata)
-                            .for_each(|(i, f)| (i, f["file"].as_str(), crate::tools::script::is_card(f)).hash(&mut h));
-                    }
-                    if name == "execute" {
-                        let calls = metadata["toolCalls"].as_array();
-                        calls.map(Vec::len).hash(&mut h);
-                        for c in calls.into_iter().flatten() {
-                            (
-                                c["tool"].as_str(),
-                                c["status"].as_str(),
-                                c["input"]["method"].as_str(),
-                                c["input"]["filePath"].as_str(),
-                                c["input"]["path"].as_str(),
-                                c["input"]["namespace"].as_str(),
-                                c["input"]["query"].as_str(),
-                                c["input"]["command"].as_str(),
-                                c["input"]["url"].as_str(),
-                                c["input"]["label"].as_str(),
-                                c["input"].as_object().map(serde_json::Map::len),
-                            )
-                                .hash(&mut h);
-                        }
-                    }
                 }
                 Part::Reasoning { text, started, completed } => (1u8, text, started, completed).hash(&mut h),
                 Part::Text { text } => {
@@ -528,13 +459,102 @@ pub(super) fn steps_from_locs<'a>(
     locs.iter().map(|loc| loc.step(messages, script_diffs)).collect()
 }
 
-pub(crate) fn has_async_markdown(body: &str) -> bool {
-    body.contains("mermaid") || rune_kit::math::may_have_math(body)
+fn strip_container_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(['-', '*', '+']).and_then(|r| r.strip_prefix([' ', '\t'])) {
+            line = rest;
+            continue;
+        }
+        let digits = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+        if digits.len() < trimmed.len()
+            && let Some(rest) = digits.strip_prefix(['.', ')']).and_then(|r| r.strip_prefix([' ', '\t']))
+        {
+            line = rest;
+            continue;
+        }
+        return trimmed;
+    }
 }
 
-pub(super) fn steps_have_async_markdown(steps: &[Step<'_>]) -> bool {
+fn strip_fence_open(rest: &str) -> Option<&str> {
+    let mark = *rest.as_bytes().first()?;
+    if mark != b'`' && mark != b'~' {
+        return None;
+    }
+    let run = rest.bytes().take_while(|&b| b == mark).count();
+    if run < 3 {
+        return None;
+    }
+    let info = &rest[run..];
+    if mark == b'`' && info.as_bytes().contains(&b'`') {
+        return None;
+    }
+    Some(info)
+}
+
+/// Whether `body` contains a fenced `mermaid` block (ignoring plain prose mentioning "mermaid").
+pub(crate) fn has_mermaid_fence(body: &str) -> bool {
+    if !(body.contains("```") || body.contains("~~~"))
+        || !body.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"mermaid"))
+    {
+        return false;
+    }
+    body.lines().any(|line| {
+        let Some(info) = strip_fence_open(strip_container_prefix(line)) else { return false };
+        let lang = info
+            .trim_start_matches([' ', '\t'])
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .next()
+            .unwrap_or("");
+        lang.eq_ignore_ascii_case("mermaid")
+    })
+}
+
+/// Conservative check for GFM Markdown tables (every GFM delimiter line contains both `|` and `-`).
+pub(crate) fn may_have_table(body: &str) -> bool {
+    body.contains('|') && body.contains('\n') && body.lines().any(|l| l.contains('|') && l.contains('-'))
+}
+
+/// Whether `body` contains any fenced code block not starting at column 0 (indented inside a list
+/// or blockquote, where `CodeFrame::inset` may be non-zero).
+fn has_indented_fence(body: &str) -> bool {
+    body.lines().any(|line| {
+        !(line.starts_with("```") || line.starts_with("~~~"))
+            && {
+                let rest = strip_container_prefix(line);
+                rest.starts_with("```") || rest.starts_with("~~~")
+            }
+    })
+}
+
+/// Resolves the `MarkdownStyle` width for `body` without subscribing plain prose or top-level
+/// code/diff replies to 1 px `layout_with` drag updates. Returns `(style_width, bool_code_overflow)`:
+/// when the second flag is `true`, `code_card` evaluates narrow-pane Wrap button visibility via a
+/// per-block boolean `layout_with` predicate so `MarkdownStyle`'s hash and `rune-kit` block memos
+/// (including syntax highlighting) stay hot across pane resize drags.
+pub(crate) fn markdown_width<S: TimelineHost>(s: &S, body: &str) -> (f32, bool) {
+    let has_fence = body.contains("```") || body.contains("~~~");
+    let may_display_math = body.contains("$$")
+        || body.contains("\\[")
+        || (has_fence && rune_kit::math::may_have_math_fence(body))
+        || (body.contains('\n') && body.lines().any(|l| strip_container_prefix(l).trim_end() == "$"));
+    if may_have_table(body) || may_display_math || (has_fence && has_indented_fence(body)) {
+        (crate::genui::width(s), false)
+    } else if has_fence && has_mermaid_fence(body) {
+        (crate::genui::diagram_width(s), false)
+    } else {
+        (crate::style::content_w(), has_fence)
+    }
+}
+
+pub(super) fn steps_have_mermaid_fence(steps: &[Step<'_>]) -> bool {
     steps.iter().any(|st| match st {
-        Step::Thought { body, .. } | Step::Text { body } => has_async_markdown(body),
+        Step::Thought { body, .. } | Step::Text { body } => has_mermaid_fence(body),
         _ => false,
     })
 }
@@ -561,13 +581,7 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
             s.tool_row_action_version(t.id).hash(&mut h);
             has_images |= !t.files.is_empty();
             if t.name == "shell" || t.name == "bash" {
-                let call = crate::tools::Call {
-                    id: t.id,
-                    name: t.name,
-                    status: t.status,
-                    input: t.input,
-                    metadata: t.metadata,
-                };
+                let call = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
                 if let Some((id, _)) = crate::tools::shell_follow(&call, |_| false) {
                     (true, s.shell_output_version(), s.shell_output(id).map(str::len)).hash(&mut h);
                 } else {
@@ -587,10 +601,11 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
     h.finish()
 }
 
-pub(super) type LookStamp = (usize, u64, bool, bool, bool, u8, &'static str, bool, u64);
-pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 3], bool);
-pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 3], crate::detail::Detail, [bool; 5]);
-pub(super) type GroupInnerStamp = (u64, u64, u64);
+pub(super) type LookStamp = (usize, u64, bool, bool, bool, u16, &'static str, bool, u64);
+pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 2], bool);
+pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 3], crate::detail::Detail, [bool; 6], u16);
+pub(super) type SubagentRowStamp = (Option<String>, bool, Option<(u8, Option<i64>, bool)>);
+pub(super) type GroupInnerStamp = (u64, u64, u64, u64);
 pub(super) type ToolsAuxStamp<'a> = (Option<&'a str>, u64, u64, Option<GroupInnerStamp>, u64, u64);
 
 /// Shared memo-key context computed once per [`super::RowSpec::build`] so `TurnText`, `Group`,
@@ -603,48 +618,6 @@ pub(super) struct RowMemoContext<'a> {
 }
 
 impl<'a> RowMemoContext<'a> {
-    pub(super) fn new<S: TimelineHost>(
-        row: &super::RowSpec,
-        s: &S,
-        p: &crate::palette::Pal,
-        t: &'a Transcript,
-    ) -> Self {
-        let look: LookStamp = (
-            p.theme,
-            p.generation,
-            p.dark,
-            p.forced,
-            p.readable,
-            opencode_ui::readability::stamp(),
-            opencode_i18n::locale().id(),
-            crate::style::hover_none(),
-            s.transcript_source_id(),
-        );
-        let geom = [
-            row.room_under(s).to_bits(),
-            crate::style::content_w().to_bits(),
-            crate::scroller::device_scale().to_bits(),
-        ];
-        Self { base: (&t.session, look, s.find_row_version(&row.key), geom, row.streaming) }
-    }
-
-    pub(super) fn turn<S: TimelineHost>(
-        self,
-        s: &S,
-        detail: crate::detail::Detail,
-        script_diffs: bool,
-        flatten_cm: bool,
-    ) -> TurnStamp<'a> {
-        let k = s.knobs();
-        let fold = [
-            crate::style::sticky_top().to_bits(),
-            crate::disclosure::fold(k).duration.to_bits(),
-            k.get(&crate::disclosure::FOLD_FEATHER).to_bits(),
-        ];
-        let flags = [script_diffs, flatten_cm, s.wrap_code_blocks(), s.reduced_motion(), s.smooth_timeline()];
-        (self.base, fold, detail, flags)
-    }
-
     pub(super) fn tools_aux<'s, S: TimelineHost>(
         self,
         s: &'s S,
@@ -656,6 +629,7 @@ impl<'a> RowMemoContext<'a> {
             (
                 expanded.stamp("r-"),
                 expanded.stamp_parts(gk, ":events:", ""),
+                expanded.stamp("ev-"),
                 s.shell_output_version(),
             )
         });
@@ -667,6 +641,66 @@ impl<'a> RowMemoContext<'a> {
             crate::copied::stamp(s),
             calls_aux_stamp(s, steps),
         )
+    }
+}
+
+pub(super) fn events_tile_stamp<S: TimelineHost>(
+    s: &S,
+    locs: &[turns::Loc],
+    messages: &[Message],
+    script_diffs: bool,
+) -> Option<u64> {
+    if !s.timeline_tiles() {
+        return None;
+    }
+    let mut h = DefaultHasher::new();
+    if let Some(steps) = steps_from_locs(locs, messages, script_diffs) {
+        for st in &steps {
+            if let Some(e) = crate::activity::label::step_event(st)
+                && e.verb == crate::activity::events::Verb::Started
+                && let Some(sh) = e.shell.as_deref()
+            {
+                s.shell_running(sh).hash(&mut h);
+            }
+        }
+    }
+    Some(h.finish())
+}
+
+pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &Step<'_>) -> SubagentRowStamp {
+    let can_open = s.can_open_subagent();
+    if !s.timeline_tiles() {
+        let resolved = can_open
+            .then(|| crate::activity::label::step_event(step))
+            .flatten()
+            .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
+        return (resolved, can_open, None);
+    }
+    let event = crate::activity::label::step_event(step);
+    let resolved = event
+        .as_ref()
+        .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
+    if let Some(t) = step.tool_ref() {
+        let run = s.subagent_run(session, t.id, resolved.as_deref(), t.status);
+        let waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c));
+        let tag = match run.state {
+            crate::subagent_card::State::Running => 1,
+            crate::subagent_card::State::Done => 2,
+            crate::subagent_card::State::Failed => 3,
+            crate::subagent_card::State::Steered => 4,
+        } | (u8::from(run.result.is_some() || !run.steps.is_empty()) << 4);
+        let live = event
+            .as_ref()
+            .is_some_and(|e| crate::activity::event_row::subagent_timer_live(e, run.state, waiting));
+        let ms = crate::activity::tiles::stamp_ms(s.knobs(), run.ms, live);
+        (resolved, can_open, Some((tag, ms, waiting)))
+    } else {
+        let ms = resolved
+            .as_deref()
+            .map(|c| s.subagent_run(session, "", Some(c), &ToolStatus::Completed))
+            .filter(|run| run.state != crate::subagent_card::State::Running)
+            .and_then(|run| run.ms);
+        (resolved, can_open, Some((0, ms, false)))
     }
 }
 

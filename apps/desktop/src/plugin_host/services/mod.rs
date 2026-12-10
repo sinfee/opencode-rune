@@ -29,6 +29,7 @@ pub mod store;
 pub(crate) mod tabs;
 pub mod timeline;
 pub(crate) mod ui;
+mod ui_bindings;
 mod updater;
 pub mod video;
 mod watch;
@@ -42,7 +43,7 @@ use std::rc::Rc;
 
 #[allow(unused_imports)]
 pub use opencode_plugin_runtime::js::{
-    self, Completer, Data, DirectArgs, HostCtx, JsError, JsFn, JsObj, JsResult, JsVal, Record,
+    self, Completer, Data, DirectArgs, HostCtx, JsError, JsFn, JsObj, JsResult, JsVal, Key, Record,
     Val, arg_bool, arg_bytes, arg_data, arg_decode, arg_f64, arg_fn, arg_i64, arg_obj,
     arg_opt_bool, arg_opt_bytes, arg_opt_decode, arg_opt_f64, arg_opt_fn, arg_opt_i64,
     arg_opt_str, arg_opt_u64, arg_str, arg_str_vec, arg_u64, arg_val, async_method, bytes_of,
@@ -74,7 +75,6 @@ pub fn reap(half: &Half, keep_vm: Option<u64>) {
     process::reap(half, keep_vm);
     websocket::reap(half, keep_vm);
     workspace::reap(half, keep_vm);
-    half.bytes_stash.reap(keep_vm);
     app_meta::reap_plugin_badge(Rc::as_ptr(&half.token) as usize, keep_vm);
     let gone: Vec<Held> = {
         let mut held = half.held.borrow_mut();
@@ -91,6 +91,15 @@ pub fn reap(half: &Half, keep_vm: Option<u64>) {
     }
 }
 
+/// Maps a desktop plugin half's [`Kind`] to its contract [`opencode_plugin_spec::Half`].
+#[inline]
+pub(super) fn spec_half(kind: Kind) -> opencode_plugin_spec::Half {
+    match kind {
+        Kind::Window => opencode_plugin_spec::Half::Window,
+        Kind::App => opencode_plugin_spec::Half::App,
+    }
+}
+
 /// `ctx.GetService(name)`, built once per VM.
 pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult<Val> {
     let cached = ctx
@@ -100,27 +109,16 @@ pub fn get_service(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str) -> JsResult
         return Ok(found.val(ctx));
     }
     if let Some(svc) = opencode_plugin_spec::ServiceName::parse(name) {
-        let half = match vmx.half.kind {
-            Kind::Window => opencode_plugin_spec::Half::Window,
-            Kind::App => opencode_plugin_spec::Half::App,
-        };
-        if !svc.halves().contains(&half) {
-            return Err(JsError::runtime(match vmx.half.kind {
-                Kind::App => format!("{name} is a window service: the app half has no window"),
-                Kind::Window => format!("{name} is an app service: get it in the app half (app.js)"),
-            }));
-        }
+        svc.check_half(spec_half(vmx.half.kind)).map_err(JsError::runtime)?;
     }
     let obj = ctx.new_object(8);
     match name {
         "Sessions" | "Models" | "Server" | "Servers" | "Theme" => {
             session::build(ctx, vmx, name, obj)?
         }
-        "Http" => net::build(ctx, vmx, name, obj)?,
+        "Http" => net::build(ctx, vmx, obj)?,
         "Workspace" => {
-            net::build(ctx, vmx, name, obj)?;
             workspace::build(ctx, vmx, obj)?;
-            workspace_fs::build(ctx, vmx, obj)?;
             super::native::build(ctx, vmx, name, obj)?;
         }
         "Secrets" => secrets::build(ctx, vmx, obj)?,
@@ -245,11 +243,11 @@ pub fn create_editor(
     vmx.half.editors_made.set(index + 1);
     super::editors::ensure(&vmx.half.id, index, initial.as_deref().unwrap_or_default());
     let obj = ctx.new_object(18);
-    let k_id = ctx.key("id");
-    ctx.obj_set(obj, k_id, Val::from(index as i64));
-    let k_plugin = ctx.key("plugin");
+    const KEY_ID: Key = Key::new("id");
+    const KEY_PLUGIN: Key = Key::new("plugin");
+    ctx.obj_set(obj, KEY_ID, Val::from(index as i64));
     let plugin_val = ctx.new_str(&vmx.half.id);
-    ctx.obj_set(obj, k_plugin, plugin_val);
+    ctx.obj_set(obj, KEY_PLUGIN, plugin_val);
 
     let id = vmx.half.id.clone();
     let p = id.clone();
@@ -336,8 +334,7 @@ pub fn create_editor(
     });
     for field in ["Changed", "Submitted", "FocusChanged", "KeyPressed"] {
         let sig = make_signal(ctx, vmx, &format!("editor.{index}.{field}"))?;
-        let k = ctx.key(field);
-        ctx.obj_set(obj, k, sig);
+        ctx.obj_set(obj, Key::new(field), sig);
     }
     Ok(obj)
 }
@@ -456,7 +453,7 @@ pub fn dep_version(app: &App, dep: &Dep) -> u64 {
             use crate::pickers::PickerHost as _;
             let sel = app.selection();
             let sid = app.active_session_id();
-            let revert = sid.and_then(|id| app.session(id).and_then(|i| i.revert.as_deref()));
+            let revert = sid.and_then(|id| app.session(id).and_then(opencode_kit::model::SessionInfo::revert));
             let steering =
                 sid.is_some_and(|id| app.inbox_for(id).is_some_and(|i| i.steering().next().is_some()));
             (

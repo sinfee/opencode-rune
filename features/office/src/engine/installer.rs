@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// (`0.5.1`) and this revision (`0.5.1.1` on disk, `0.5.1-1` in the release index). Bump it when
 /// the desktop requires a newer `apps/office-engine` protocol or behavior; desktop updates with the
 /// same revision reuse the already-installed engine without redownloading.
-pub const OFFICE_ENGINE_REVISION: u32 = 3;
+pub const OFFICE_ENGINE_REVISION: u32 = 6;
 
 #[cfg(target_os = "macos")]
 pub const ENGINE_BUNDLE_NAME: &str = "OpenCode Office Engine.app";
@@ -140,8 +140,7 @@ impl Fault {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn host(url: &str) -> String {
-        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-        rest.split(['/', '?', '#']).next().unwrap_or_default().to_owned()
+        net_trust::sidecar::url_host(url)
     }
 }
 
@@ -151,7 +150,10 @@ impl std::fmt::Display for Fault {
         match self {
             Self::NotPublished => write!(f, "This build has no Office viewer engine download for its platform."),
             Self::DownloadConsentRequired => write!(f, "Office 预览需要下载组件。点击重试可开始下载。"),
-            Self::Incompatible { expected, served } => write!(f, "No compatible Office viewer engine is published (expected revision {expected}, manifest served {served})."),
+            Self::Incompatible { expected, served } => write!(
+                f,
+                "No compatible Office viewer engine is available for this build (needs revision {expected}, manifest serves {served}). Update OpenCode to use the Office viewer."
+            ),
             Self::Unreachable { host, why } => write!(f, "Couldn't reach {host} ({why:?}). Check your connection and try again."),
             Self::Blocked { host, status } | Self::Server { host, status } => write!(f, "{host} answered HTTP {status}."),
             Self::Unexpected { host } => write!(f, "{host} answered with a page that isn't the Office engine index."),
@@ -281,18 +283,4 @@ pub(crate) fn err_write(err: &std::io::Error) -> Fault {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
-}
+pub(crate) use net_trust::sidecar::is_reparse_or_symlink;

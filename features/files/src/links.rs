@@ -502,12 +502,14 @@ fn open_file_link(
     // No `tx.instant()` here: the side region this opens flies on `SIDE_SPRING`, and a tab
     // switch in an open one lands at once (`show_pane_tab`).
     host.ensure_session_review(sid);
-    {
+    let close_pdf = {
         let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
         // Ask again for a file that wasn't there, or whose answer was lost.
-        if ws.docs.get(path).is_some_and(|d| !d.content().has_content()) {
-            ws.invalidate_document(path);
-        }
+        ws.docs.get(path).is_some_and(|d| !d.content().has_content())
+            && ws.invalidate_document(path)
+    };
+    if close_pdf {
+        host.close_pdf_preview(sid, path);
     }
     ops::ensure_file_loaded(host, sid, path);
     let pending = {
@@ -528,28 +530,43 @@ fn open_file_link(
 
 /// The file a link asked for has loaded: opens its tab, or says it isn't there.
 pub(crate) fn finish_file_link(host: &mut dyn FilesHost, sid: &str, path: &str, link: LinkOpen, tx: &mut Tx) {
-    let missing = {
+    let (missing, close_pdf) = {
         let pane = host.files_mut();
-        let waker = pane.waker.clone();
-        let Some(ws) = pane.sessions.get_mut(sid) else { return };
-        if ws.docs.get(path).is_none_or(|d| d.content().is_missing()) {
-            ws.invalidate_document(path);
-            if ws.known_files.remove(path) {
-                ws.reindex(waker.as_ref());
+        if !pane.sessions.contains_key(sid) {
+            return;
+        }
+        let is_missing = pane
+            .sessions
+            .get(sid)
+            .is_none_or(|ws| ws.docs.get(path).is_none_or(|d| d.content().is_missing()));
+        if is_missing {
+            let close_pdf = pane
+                .sessions
+                .get_mut(sid)
+                .is_some_and(|ws| ws.invalidate_document(path));
+            pane.remove_known_file(sid, path);
+            if let Some(ws) = pane.sessions.get_mut(sid) {
+                ws.rebuild_tree();
             }
-            ws.rebuild_tree();
-            true
+            (true, close_pdf)
         } else {
             // A line is in the source: a rendered file shows it there.
-            if link.lines.is_some()
-                && (markdown::is_markdown(path) || ws.html.contains_key(path) || ws.tables.contains_key(path))
+            if let Some(ws) = pane.sessions.get_mut(sid)
+                && link.lines.is_some()
+                && (markdown::is_markdown(path)
+                    || ws.html.contains_key(path)
+                    || ws.tables.contains_key(path)
+                    || ws.evicted_previews.contains_key(path))
             {
                 ws.close_preview(path);
                 ws.md.entry(path.to_owned()).or_default().mode.step(markdown::PreviewModeEvent::ShowSource);
             }
-            false
+            (false, false)
         }
     };
+    if close_pdf {
+        host.close_pdf_preview(sid, path);
+    }
     if missing {
         tx.instant();
         let title = if is_bare_word(path) {
@@ -572,7 +589,7 @@ pub(crate) fn finish_file_link(host: &mut dyn FilesHost, sid: &str, path: &str, 
 /// NEVER calls `exists()` / `metadata()` / `canonicalize()` on UNC or device paths. At most
 /// reveals a verified local fixed-drive path in the file manager (`SHOpenFolderAndSelectItems` /
 /// `open -R`).
-pub(crate) fn reveal_outside_file(host: &mut dyn FilesHost, path: &str) {
+pub fn reveal_outside_file(host: &mut dyn FilesHost, path: &str) {
     let Some(clean) = browser_policy::safe_local_reveal_path(path) else {
         host.toast_say(opencode_i18n::t!("rune.files.link.outside").to_owned(), path.to_owned());
         return;

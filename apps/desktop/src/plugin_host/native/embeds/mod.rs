@@ -16,9 +16,10 @@ use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+use opencode_plugin_runtime::bindings::{Encoded, TypedCompleter, services::embeds as binding};
 use opencode_plugin_runtime::js::{
-    Completer, Data, DirectArgs, HostCtx, JsError, JsResult, Val, arg_opt_decode, arg_str, arg_val,
-    async_method, data_to_val, method, val_to_data,
+    Completer, Data, DirectArgs, HostCtx, JsError, JsResult, Key, Val, arg_opt_decode,
+    async_method, val_to_data,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use rune::time::Instant;
@@ -32,9 +33,9 @@ pub use bridge::take_messages;
 pub use poll::{active_mounted_tab_ids, changes, close_all, engine_version, has_any, is_embed_tab, on_engine_tab_closed, on_ime, poll, reap_plugin, version};
 pub use view::view;
 use super::super::cx::{self, Dep, Request};
-use super::super::services::{lazy_signals, with_app};
+use super::super::services::{lazy_signals, spec_half, with_app};
 use super::super::vm::Vmx;
-use super::{opt_str_val, vmx_of};
+use super::vmx_of;
 use crate::App;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,76 +115,78 @@ pub enum EmbedAction {
     PostMessage { id: String, payload_json: String },
 }
 
-/// Builds the `Embeds` JS service object for VM `vmx`.
-pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "Available", |_, _| {
+struct EmbedsServiceHost(Rc<str>);
+
+impl binding::Service for EmbedsServiceHost {
+    fn available(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
         cx::read(Dep::EmbedEngine);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let avail = with_app("Embeds.Available", |app| Ok(!app.browser_unsupported()))?;
-            Ok(Val::bool(avail))
+            with_app("Embeds.Available", |app| Ok(!app.browser_unsupported()))
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Ok(Val::bool(false))
+            Ok(false)
         }
-    });
-    let p_nav = plugin.clone();
-    method(ctx, obj, "Navigate", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        let url = arg_str(ctx, args, 1)?;
-        cx::ask(&p_nav, Request::Embed(EmbedAction::Navigate { id, url }));
-        Ok(Val::UNDEFINED)
-    });
-    let p_reload = plugin.clone();
-    method(ctx, obj, "Reload", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        cx::ask(&p_reload, Request::Embed(EmbedAction::Reload { id }));
-        Ok(Val::UNDEFINED)
-    });
-    let p_back = plugin.clone();
-    method(ctx, obj, "Back", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        cx::ask(&p_back, Request::Embed(EmbedAction::Back { id }));
-        Ok(Val::UNDEFINED)
-    });
-    let p_fwd = plugin.clone();
-    method(ctx, obj, "Forward", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        cx::ask(&p_fwd, Request::Embed(EmbedAction::Forward { id }));
-        Ok(Val::UNDEFINED)
-    });
-    let p_close = plugin.clone();
-    method(ctx, obj, "Close", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        cx::ask(&p_close, Request::Embed(EmbedAction::Close { id }));
-        Ok(Val::UNDEFINED)
-    });
-    let p_state = plugin.clone();
-    method(ctx, obj, "State", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        cx::read(Dep::Embed(p_state.clone(), id.clone()));
-        let data = with_app("Embeds.State", |app| {
+    }
+
+    fn navigate(&self, _ctx: &mut HostCtx<'_>, id: String, url: String) -> JsResult<()> {
+        cx::ask(&self.0, Request::Embed(EmbedAction::Navigate { id, url }));
+        Ok(())
+    }
+
+    fn reload(&self, _ctx: &mut HostCtx<'_>, id: String) -> JsResult<()> {
+        cx::ask(&self.0, Request::Embed(EmbedAction::Reload { id }));
+        Ok(())
+    }
+
+    fn back(&self, _ctx: &mut HostCtx<'_>, id: String) -> JsResult<()> {
+        cx::ask(&self.0, Request::Embed(EmbedAction::Back { id }));
+        Ok(())
+    }
+
+    fn forward(&self, _ctx: &mut HostCtx<'_>, id: String) -> JsResult<()> {
+        cx::ask(&self.0, Request::Embed(EmbedAction::Forward { id }));
+        Ok(())
+    }
+
+    fn close(&self, _ctx: &mut HostCtx<'_>, id: String) -> JsResult<()> {
+        cx::ask(&self.0, Request::Embed(EmbedAction::Close { id }));
+        Ok(())
+    }
+
+    fn state(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        id: String,
+    ) -> JsResult<Encoded<opencode_plugin_spec::EmbedState>> {
+        cx::read(Dep::Embed(self.0.clone(), id.clone()));
+        with_app("Embeds.State", |app| {
             let embeds = app.kernel.slots.get(&EMBEDS);
             Ok(embeds
-                .get_owned(&p_state, &id)
-                .map_or_else(|| EmbedPhase::Closed.to_data(), |e| e.phase.to_data()))
-        })?;
-        Ok(data_to_val(ctx, &data))
-    });
-    async_method(ctx, obj, "CreateAsync", create_async)?;
-    async_method(ctx, obj, "EvalAsync", eval_async)?;
-    let p_css_in = plugin.clone();
-    method(ctx, obj, "InsertCss", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        let css = arg_str(ctx, args, 1)?;
+                .get_owned(&self.0, &id)
+                .map_or_else(|| EmbedPhase::Closed.to_spec(), |e| e.phase.to_spec())
+                .into())
+        })
+    }
+
+    fn eval_async(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        id: String,
+        js: String,
+        done: TypedCompleter<Data>,
+    ) -> JsResult<()> {
+        eval_async(ctx, id, js, done.into_raw())
+    }
+
+    fn insert_css(&self, _ctx: &mut HostCtx<'_>, id: String, css: String) -> JsResult<Option<String>> {
         if css.len() > bridge::MAX_EMBED_CSS_BYTES {
-            return Ok(Val::NULL);
+            return Ok(None);
         }
         let key = with_app("Embeds.InsertCss", |app| {
             let embeds = app.kernel.slots.get(&EMBEDS);
-            let Some(entry) = embeds.get_owned(&p_css_in, &id) else { return Ok(None) };
+            let Some(entry) = embeds.get_owned(&self.0, &id) else { return Ok(None) };
             let used: usize = entry.injected_css.values().map(String::len).sum();
             if entry.phase.tab_id().is_none()
                 || entry.injected_css.len() >= bridge::MAX_CSS_PER_EMBED
@@ -194,46 +197,58 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
             Ok(Some(embeds.alloc_css_key()))
         })?;
         if let Some(ref k) = key {
-            cx::ask(&p_css_in, Request::Embed(EmbedAction::InsertCss { id, key: k.clone(), css }));
+            cx::ask(&self.0, Request::Embed(EmbedAction::InsertCss { id, key: k.clone(), css }));
         }
-        Ok(opt_str_val(ctx, key.as_deref()))
-    });
-    let p_css_rm = plugin.clone();
-    method(ctx, obj, "RemoveCss", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        let key = arg_str(ctx, args, 1)?;
-        cx::ask(&p_css_rm, Request::Embed(EmbedAction::RemoveCss { id, key }));
-        Ok(Val::UNDEFINED)
-    });
-    let p_msg = plugin;
-    method(ctx, obj, "PostMessage", move |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        let data = val_to_data(ctx, arg_val(args, 1))?;
+        Ok(key)
+    }
+
+    fn remove_css(&self, _ctx: &mut HostCtx<'_>, id: String, css_key: String) -> JsResult<()> {
+        cx::ask(&self.0, Request::Embed(EmbedAction::RemoveCss { id, key: css_key }));
+        Ok(())
+    }
+
+    fn post_message(&self, ctx: &mut HostCtx<'_>, id: String, payload: Val) -> JsResult<bool> {
+        let data = val_to_data(ctx, payload)?;
         let Ok(payload_json) = serde_json::to_string(&data.to_json()) else {
-            return Ok(Val::bool(false));
+            return Ok(false);
         };
         if payload_json.len() > bridge::MAX_EMBED_MSG_BYTES {
-            return Ok(Val::bool(false));
+            return Ok(false);
         }
         let ok = with_app("Embeds.PostMessage", |app| {
             Ok(app
                 .kernel
                 .slots
                 .get(&EMBEDS)
-                .get_owned(&p_msg, &id)
+                .get_owned(&self.0, &id)
                 .and_then(|e| e.phase.tab_id())
                 .is_some())
         })?;
         if ok {
-            cx::ask(&p_msg, Request::Embed(EmbedAction::PostMessage { id, payload_json }));
+            cx::ask(&self.0, Request::Embed(EmbedAction::PostMessage { id, payload_json }));
         }
-        Ok(Val::bool(ok))
-    });
-    async_method(ctx, obj, "CaptureAsync", bridge::capture_async)?;
+        Ok(ok)
+    }
+
+    fn capture_async(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        id: String,
+        done: TypedCompleter<Option<opencode_plugin_spec::ImageId>>,
+    ) -> JsResult<()> {
+        bridge::capture_async(ctx, id, done.into_raw())
+    }
+}
+
+/// Builds the `Embeds` JS service object for VM `vmx`.
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    const KEY_MESSAGE: Key = Key::new("Message");
+    let plugin = vmx.half.id.clone();
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(EmbedsServiceHost(plugin)))?;
+    async_method(ctx, obj, binding::KEY_CREATE_ASYNC.as_str(), create_async)?;
     let msg_sig = bridge::build_message_signal(ctx, vmx)?;
-    let k_msg = ctx.key("Message");
-    ctx.obj_set(obj, k_msg, msg_sig);
-    lazy_signals(ctx, vmx, obj, "Embeds", &["Changed"])
+    ctx.obj_set(obj, KEY_MESSAGE, msg_sig);
+    lazy_signals(ctx, vmx, obj, binding::SERVICE, &["Changed"])
 }
 
 fn caller_identity(ctx: &HostCtx<'_>) -> JsResult<(String, Option<u64>)> {
@@ -412,9 +427,7 @@ fn create_in_app(
     }
 }
 
-fn eval_async(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let embed_id = arg_str(ctx, args, 0)?;
-    let js = arg_str(ctx, args, 1)?;
+fn eval_async(ctx: &mut HostCtx<'_>, embed_id: String, js: String, done: Completer) -> JsResult<()> {
     let (plugin_id, _) = caller_identity(ctx)?;
     #[cfg(target_arch = "wasm32")]
     {

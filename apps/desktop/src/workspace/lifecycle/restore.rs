@@ -358,19 +358,19 @@ impl RestoreHost for App {
     }
 
     fn is_cold_transcript(&self, id: &str) -> bool {
-        self.launch.cold_transcript.as_ref().is_some_and(|cold| cold.id == id)
+        self.launch.cold_transcripts.contains_key(id)
     }
 
     fn is_session_busy(&self, id: &str) -> bool {
         self.session_busy(id)
     }
 
-    fn set_cold_transcript(&mut self, cold: Option<ColdTranscript>) {
-        self.launch.cold_transcript = cold;
+    fn set_cold_transcript(&mut self, cold: ColdTranscript) {
+        self.launch.cold_transcripts.insert(cold.id, cold.older);
     }
 
     fn more_above(&self, id: &str) -> bool {
-        self.pages.more_above(id)
+        self.pages.more_above(id) || self.transcripts.get(id).is_some_and(Transcript::has_cold)
     }
 
     fn has_session(&self, id: &str) -> bool {
@@ -378,7 +378,7 @@ impl RestoreHost for App {
     }
 
     fn session_title(&self, id: &str) -> Option<&str> {
-        self.sessions.iter().find(|s| s.id == id).map(|s| s.title.as_str())
+        self.sessions.iter().find(|s| s.id == id).map(|s| &*s.title)
     }
 
     fn session_updated(&self, id: &str) -> Option<i64> {
@@ -389,8 +389,12 @@ impl RestoreHost for App {
         self.transcripts.get(id)
     }
 
+    fn transcript_version(&self, id: &str) -> Option<u64> {
+        self.has_transcript(id).then(|| self.own_transcript_version(id))
+    }
+
     fn insert_transcript(&mut self, id: String, transcript: Transcript) {
-        self.transcripts.insert(id, transcript);
+        self.transcript_edits.edit_or_insert(&mut self.transcripts, &id, |t, _| { *t = transcript; (Some(0), ()) });
     }
 
     fn restore_expanded(&mut self, touched: Vec<(String, bool)>) {
@@ -492,7 +496,7 @@ impl RestoreHost for App {
     }
 
     fn side_stamp(&self) -> u64 { self.kernel.slots.version(&crate::panels::SIDE) }
-    fn side_resizing(&self) -> bool { self.kernel.slots.untracked(&crate::panels::SIDE).is_resizing() }
+    fn side_resizing(&self) -> bool { crate::tick::is_resize_dragging(self) }
     fn take_side_resize_only(&self, is_hot: &dyn Fn(&str) -> bool) -> Option<(u64, u64, bool)> {
         let (bumps, ok) = self.kernel.slots.untracked(&crate::panels::SIDE).take_resize_only(is_hot);
         Some((self.kernel.slots.version(&crate::panels::SIDE), bumps, ok))

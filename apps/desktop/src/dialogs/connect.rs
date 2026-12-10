@@ -15,6 +15,11 @@ use crate::pickers::PickerHost as _;
 pub(crate) static CONNECT: Slot<Connect> = Slot::new();
 static CATALOGS: Slot<Catalogs> = Slot::new();
 
+/// Approximate heap bytes cached in this window's Connect `Catalogs` slot (untracked).
+pub(crate) fn catalogs_estimated_bytes(app: &App) -> usize {
+    app.kernel.slots.try_untracked(&CATALOGS).map_or(0, Catalogs::estimated_bytes)
+}
+
 impl ConnectHost for App {
     fn connect(&self) -> &Connect {
         self.kernel.slots.get(&CONNECT)
@@ -44,6 +49,9 @@ impl ConnectHost for App {
     }
 
     fn agent_directory(&self) -> Option<String> {
+        if self.settings_open() {
+            return None;
+        }
         let active = crate::servers::runtime::active(self);
         match &*self.route {
             crate::Route::Session { id, server } if server == active => self
@@ -83,14 +91,11 @@ impl ConnectHost for App {
         use opencode_kit::servers::loopback_origin;
         use opencode_servers::ServerConn;
         let key = crate::servers::runtime::active(self);
-        if key.is_sidecar() {
-            return AuthHost::Local;
-        }
         let Some(entry) = crate::servers::registry::list(self).into_iter().find(|e| &e.key() == key) else {
             return AuthHost::Remote(crate::servers::runtime::label(key));
         };
         match &entry.conn {
-            ServerConn::Sidecar { .. } => AuthHost::Local,
+            conn if conn.is_local_builtin() => AuthHost::Local,
             ServerConn::Http { http, .. } if loopback_origin(&http.url).is_some() => AuthHost::Local,
             conn => AuthHost::Remote(crate::servers::registry::label(conn)),
         }
@@ -168,6 +173,16 @@ impl ConnectHost for App {
         self.composer_ext.pickers.load_agents(list);
     }
 
+    fn try_apply_cached_picker_list(&mut self, list: PickerList, content_id: u64) -> bool {
+        match list {
+            PickerList::Providers => self.composer_ext.pickers.try_apply_cached_providers(content_id),
+            PickerList::Models => self.composer_ext.pickers.try_apply_cached_models(content_id),
+            PickerList::Agents => self.composer_ext.pickers.try_apply_cached_agents(content_id),
+            // Config always feeds `app_meta::update_from_config(value)`.
+            PickerList::Config | PickerList::Integrations => false,
+        }
+    }
+
     fn apply_picker_list(&mut self, list: PickerList, content_id: u64, value: &Value) {
         match list {
             PickerList::Providers => self.composer_ext.pickers.apply_cached_providers(content_id, value),
@@ -190,7 +205,7 @@ impl ConnectHost for App {
     }
 
     fn apply_connected_model(&mut self, key: &str, variant: Option<&str>, scope: Option<&str>, tx: &mut Tx) {
-        let Some(m) = self.composer_ext.pickers.catalog.models.iter().find(|m| m.key == key).cloned() else { return };
+        let Some(m) = self.composer_ext.pickers.catalog.models.iter().find(|m| m.key.as_ref() == key).cloned() else { return };
         if scope.is_none() {
             self.close_settings();
             self.new_session(tx);
@@ -284,7 +299,7 @@ impl App {
     }
 
     /// Cell identity and version of the provider/integration catalog slot (registers a tracked read).
-    pub(crate) fn catalogs_stamp(&self) -> (u32, u64) {
+    pub(crate) fn catalogs_stamp(&self) -> (u64, u64) {
         let _ = self.kernel.slots.get(&CATALOGS);
         (self.kernel.slots.cell_id(&CATALOGS), self.kernel.slots.version(&CATALOGS))
     }
@@ -355,7 +370,7 @@ impl Feature<App> for ConnectFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     view::layer(s, p, cx)
                 })
                 .above(crate::message_nav::JUMP_OVERLAY_ID)
@@ -365,7 +380,7 @@ impl Feature<App> for ConnectFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(WELCOME_OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     welcome::layer(s, p, cx)
                 })
                 .above(OVERLAY_ID)
@@ -374,7 +389,7 @@ impl Feature<App> for ConnectFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(USAGE_LIMIT_OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     usage_limit::layer(s, p, cx)
                 })
                 .above(WELCOME_OVERLAY_ID)
@@ -383,7 +398,7 @@ impl Feature<App> for ConnectFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(UNPAID_OVERLAY_ID)
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     unpaid::layer(s, p, cx)
                 })
                 .above(USAGE_LIMIT_OVERLAY_ID)
@@ -421,30 +436,30 @@ mod scenes {
 
     /// 25 models from Drive, the first of them picked.
     fn long_models(s: &mut App) {
-        s.composer_ext.pickers.catalog.models.retain(|m| m.provider != "drive");
-        s.composer_ext.pickers.catalog.models.extend((1..=25).map(|i| crate::pickers::Model {
-            key: format!("drive:model-{i}"),
-            id: format!("model-{i}"),
-            provider: "drive".into(),
-            group: "Drive".into(),
-            name: format!("Drive Model {i}"),
-            variants: vec![],
-            hidden: false,
-            free: false,
-            latest: false,
-            inputs: vec![],
-            tools: true,
-        }));
+        s.composer_ext.pickers.catalog.mutate_models(|models| {
+            models.retain(|m| m.provider != "drive");
+            models.extend((1..=25).map(|i| crate::pickers::Model {
+                key: format!("drive:model-{i}").into_boxed_str(),
+                id: format!("model-{i}"),
+                provider: "drive".into(),
+                group: "Drive".into(),
+                name: format!("Drive Model {i}"),
+                tools: true,
+                ..Default::default()
+            }));
+        });
         super::preview_step(s, "drive", Step::Models);
     }
 
     /// Single-provider models scene: keeps live Drive models when present, or seeds sample ones for fixture runs.
     fn single_models(s: &mut App) {
         if !s.composer_ext.pickers.catalog.models.iter().any(|m| m.provider == "drive") {
-            s.composer_ext.pickers.catalog.models.extend([
-                crate::pickers::Model { key: "drive:simulated".into(), id: "simulated".into(), provider: "drive".into(), group: "Drive".into(), name: "Drive Simulated".into(), variants: vec![], hidden: false, free: false, latest: false, inputs: vec![], tools: true },
-                crate::pickers::Model { key: "drive:fast".into(), id: "fast".into(), provider: "drive".into(), group: "Drive".into(), name: "Drive Fast".into(), variants: vec![], hidden: false, free: false, latest: false, inputs: vec![], tools: true },
-            ]);
+            s.composer_ext.pickers.catalog.mutate_models(|models| {
+                models.extend([
+                    crate::pickers::Model { key: "drive:simulated".into(), id: "simulated".into(), provider: "drive".into(), group: "Drive".into(), name: "Drive Simulated".into(), tools: true, ..Default::default() },
+                    crate::pickers::Model { key: "drive:fast".into(), id: "fast".into(), provider: "drive".into(), group: "Drive".into(), name: "Drive Fast".into(), tools: true, ..Default::default() },
+                ]);
+            });
         }
         super::preview_step(s, "drive", Step::Models);
     }
@@ -461,10 +476,12 @@ mod scenes {
                 ProviderInfo { id: "ws-anthropic".into(), name: "Acme / Anthropic".into(), integration: Some("opencode".into()) },
             ],
         );
-        s.composer_ext.pickers.catalog.models.extend([
-            crate::pickers::Model { key: "ws-openai:gpt-5".into(), id: "gpt-5".into(), provider: "ws-openai".into(), group: "Acme / OpenAI".into(), name: "GPT-5".into(), variants: vec![], hidden: false, free: false, latest: false, inputs: vec![], tools: true },
-            crate::pickers::Model { key: "ws-anthropic:claude-sonnet".into(), id: "claude-sonnet".into(), provider: "ws-anthropic".into(), group: "Acme / Anthropic".into(), name: "Claude Sonnet".into(), variants: vec![], hidden: false, free: false, latest: false, inputs: vec![], tools: true },
-        ]);
+        s.composer_ext.pickers.catalog.mutate_models(|models| {
+            models.extend([
+                crate::pickers::Model { key: "ws-openai:gpt-5".into(), id: "gpt-5".into(), provider: "ws-openai".into(), group: "Acme / OpenAI".into(), name: "GPT-5".into(), tools: true, ..Default::default() },
+                crate::pickers::Model { key: "ws-anthropic:claude-sonnet".into(), id: "claude-sonnet".into(), provider: "ws-anthropic".into(), group: "Acme / Anthropic".into(), name: "Claude Sonnet".into(), tools: true, ..Default::default() },
+            ]);
+        });
         super::preview_step(s, "opencode", Step::Models);
     }
 
@@ -515,6 +532,7 @@ mod scenes {
                 instructions: "Confirm this code in your browser: ABCD-1234".into(),
                 code: false,
                 paste: false,
+                notice: None,
                 created: 0,
                 expires: 0,
             };
@@ -532,7 +550,7 @@ mod scenes {
             let method = oauth("device", "Sign in with OpenCode");
             let signin = Signin::Key(method.clone());
             super::preview_step(s, "opencode", connect(State::Refreshing(sel(method), signin)));
-            let credential = Connection { credential: true, id: "cred-personal".into(), label: "Personal".into(), method: "oauth".into(), status: None };
+            let credential = Connection { credential: true, id: "cred-personal".into(), label: "Personal".into(), method: "oauth".into(), status: None, identity: None };
             let read = CatalogRead {
                 integrations: Some(vec![Integration { id: "opencode".into(), name: "OpenCode".into(), connections: vec![credential], ..Default::default() }]),
                 providers: Some(serde_json::json!([{ "id": "opencode", "name": "Personal / OpenCode", "integrationID": "opencode" }])),
@@ -553,6 +571,7 @@ mod scenes {
                 instructions: "Complete authorization in your browser. This window will close automatically.".into(),
                 code: false,
                 paste: false,
+                notice: None,
                 created: 0,
                 expires: 0,
             };
@@ -560,6 +579,29 @@ mod scenes {
                 s,
                 "poe",
                 connect(State::Waiting(sel(method.clone()), Signin::Browser { method, auth, failed: false, paste: Paste::Unsupported })),
+            );
+        }),
+        ("connect-signin-notice", |s| {
+            let method = oauth("google", "Sign in with Google (AI Ultra)");
+            let auth = Authorization {
+                attempt: "con_notice".into(),
+                url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+                instructions: "Complete Google sign-in in your browser.".into(),
+                code: false,
+                paste: true,
+                notice: Some(
+                    "Requests on your Google AI Ultra plan follow Google's Unpaid Services Terms: Google logs prompts, code and responses to improve its models, including through human review. https://ai.google.dev/gemini-api/terms#unpaid-services".into(),
+                ),
+                created: 0,
+                expires: 0,
+            };
+            super::preview_step(
+                s,
+                "google-ai-plan",
+                connect(State::Waiting(
+                    sel(method.clone()),
+                    Signin::Browser { method, auth, failed: false, paste: Paste::Editing { open: None, error: None } },
+                )),
             );
         }),
         ("chatgpt-usage-limit", |s| {
@@ -580,20 +622,18 @@ mod scenes {
         }),
         ("unpaid-models", |s| {
             crate::scenes::open_scene(s);
-            s.composer_ext.pickers.catalog.provider_order = vec!["opencode".into()];
-            s.composer_ext.pickers.catalog.models = vec![
+            s.composer_ext.pickers.catalog.set_provider_order(vec!["opencode".into()]);
+            s.composer_ext.pickers.catalog.set_models(vec![
                 crate::pickers::Model {
                     key: "opencode:big-pickle".into(),
                     id: "big-pickle".into(),
                     provider: "opencode".into(),
                     group: "OpenCode".into(),
                     name: "Big Pickle (free)".into(),
-                    variants: Vec::new(),
-                    hidden: false,
                     free: true,
                     latest: true,
-                    inputs: Default::default(),
                     tools: true,
+                    ..Default::default()
                 },
                 crate::pickers::Model {
                     key: "opencode:minimax-free".into(),
@@ -601,14 +641,11 @@ mod scenes {
                     provider: "opencode".into(),
                     group: "OpenCode".into(),
                     name: "MiniMax M2.5 Free".into(),
-                    variants: Vec::new(),
-                    hidden: false,
                     free: true,
-                    latest: false,
-                    inputs: Default::default(),
                     tools: true,
+                    ..Default::default()
                 },
-            ];
+            ]);
             super::unpaid::preview(s);
         }),
     ]);

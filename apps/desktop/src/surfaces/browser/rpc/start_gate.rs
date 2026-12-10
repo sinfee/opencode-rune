@@ -24,6 +24,12 @@ pub(super) struct StartWaiter {
     release: Sender<()>,
 }
 
+impl StartWaiter {
+    pub(super) fn matches(&self, server_key: &ServerKey, session_id: &str) -> bool {
+        self.server_key == *server_key && self.session_id == session_id
+    }
+}
+
 impl Drop for StartWaiter {
     fn drop(&mut self) {
         let _ = self.release.send(());
@@ -33,6 +39,9 @@ impl Drop for StartWaiter {
 /// Releases all pending new-session prompt-gate waiters immediately (called on window close so
 /// closing a window mid-hold wakes the worker thread in 0 ms to post the prompt on its own server).
 pub fn release_start_waiters(app: &mut App) {
+    if app.kernel.slots.untracked(&BROWSER_RPC).start_waiters.is_empty() {
+        return;
+    }
     app.kernel.slots.get_mut(&BROWSER_RPC).start_waiters.clear();
 }
 
@@ -87,6 +96,7 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
                 st.next_diag_scope = st.next_diag_scope.saturating_add(1);
                 st.next_diag_scope
             };
+            let waker = st.waker.clone();
             let att = st.sessions.entry(key.clone()).or_insert_with(|| {
                 SessionAttachment::new(
                     active_server.clone(),
@@ -94,6 +104,7 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
                     LocationRef::new(dir.clone(), None),
                     server.clone(),
                     scope_seed,
+                    waker,
                 )
             });
             if att.location.directory != dir {

@@ -9,14 +9,13 @@ use std::time::Duration;
 
 use opencode_kernel::Slot;
 use opencode_kit::model::{Message, Part, Transcript};
+use opencode_plugin_runtime::bindings::{Encoded, services::timeline as binding};
 use opencode_plugin_spec as spec;
+pub use opencode_plugin_spec::TurnSummary;
 use rune::Tx;
 use session_view::timeline::RowContent;
 
-use super::{
-    HostCtx, JsResult, Val, arg_opt_decode, arg_opt_str, arg_str, lazy_signals, method, record,
-    with_app,
-};
+use super::{HostCtx, JsResult, Val, lazy_signals, spec_half, with_app};
 use crate::App;
 use crate::plugin_host::cx::{self, Dep, Request};
 use crate::plugin_host::vm::Vmx;
@@ -27,23 +26,6 @@ const PULSE_SECS: f64 = 1.5;
 const MAX_HISTORY_PAGES: usize = 20;
 /// Maximum wall-clock seconds to wait for a session open or history page before abandoning seek.
 const SEEK_TIMEOUT_SECS: f64 = 8.0;
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TimelineScrollOptions {
-    highlight: Option<bool>,
-}
-
-/// Ordered turn summary returned by `Timeline.Turns`.
-pub struct TurnSummary {
-    pub id: String,
-    pub message_id: String,
-    pub role: spec::TurnRole,
-    pub text: String,
-    pub timestamp: f64,
-    pub steps: i64,
-    pub completed: bool,
-}
 
 /// Explicit state machine for programmatic timeline scroll-to-message navigation.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,11 +160,16 @@ pub struct TimelineNavSlot {
 /// Kernel-registered slot owning plugin timeline scroll paging and pulse highlight state.
 pub(crate) static TIMELINE_NAV: Slot<TimelineNavSlot> = Slot::new();
 
-/// Builds the `Timeline` JS service object.
-pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    let plugin = vmx.half.id.clone();
-    method(ctx, obj, "Turns", |ctx, args| {
-        let session_id = arg_opt_str(ctx, args, 0)?;
+struct TimelineHost {
+    plugin: Rc<str>,
+}
+
+impl binding::Service for TimelineHost {
+    fn turns(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        session_id: Option<String>,
+    ) -> JsResult<Encoded<Vec<TurnSummary>>> {
         if session_id.is_none() {
             cx::read(Dep::Routed);
         }
@@ -195,41 +182,27 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
             cx::read(Dep::TimelineTurns(sid.to_owned()));
             Ok(collect_turns(app, sid))
         })?;
-        let rows: Vec<Val> = turns
-            .into_iter()
-            .map(|turn| {
-                record(ctx, 7, |r| {
-                    r.str("id", &turn.id);
-                    r.str("messageId", &turn.message_id);
-                    r.str("role", turn.role.as_str());
-                    r.str("text", &turn.text);
-                    r.num("timestamp", turn.timestamp);
-                    r.int("steps", turn.steps);
-                    r.bool("completed", turn.completed);
-                })
-            })
-            .collect();
-        Ok(ctx.new_array_from(&rows))
-    });
-    method(ctx, obj, "ActiveMessage", |ctx, _| {
+        Ok(turns.into())
+    }
+
+    fn active_message(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<String>> {
         cx::read(Dep::Routed);
         cx::read(Dep::TimelineActive);
-        let active = with_app("Timeline.ActiveMessage", |app| Ok(active_message(app)))?;
-        Ok(match active {
-            Some(id) => ctx.new_str(&id),
-            None => Val::NULL,
-        })
-    });
-    method(ctx, obj, "ScrollToMessage", move |ctx, args| {
-        let session_id = arg_str(ctx, args, 0)?;
-        let message_id = arg_str(ctx, args, 1)?;
-        let opts: TimelineScrollOptions =
-            arg_opt_decode(ctx, args, 2, "TimelineScrollOptions")?;
-        let highlight = opts.highlight.unwrap_or(false);
+        with_app("Timeline.ActiveMessage", |app| Ok(active_message(app)))
+    }
+
+    fn scroll_to_message(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        session_id: String,
+        message_id: String,
+        opts: Option<spec::TimelineScrollOptions>,
+    ) -> JsResult<bool> {
+        let highlight = opts.and_then(|o| o.highlight).unwrap_or(false);
         if message_id.is_empty() {
-            return Ok(Val::bool(false));
+            return Ok(false);
         }
-        let ok = with_app("Timeline.ScrollToMessage", |app| {
+        with_app("Timeline.ScrollToMessage", |app| {
             let target_sid = if session_id.is_empty() {
                 let Some(active) = app.active_session_id() else {
                     return Ok(false);
@@ -244,14 +217,23 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                 session_id
             };
             cx::ask(
-                &plugin,
+                &self.plugin,
                 Request::ScrollToMessage { session_id: target_sid, message_id, highlight },
             );
             Ok(true)
-        })?;
-        Ok(Val::bool(ok))
-    });
-    lazy_signals(ctx, vmx, obj, "Timeline", &["Changed", "ActiveMessageChanged"])
+        })
+    }
+}
+
+/// Builds the `Timeline` JS service object.
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(
+        ctx,
+        obj,
+        spec_half(vmx.half.kind),
+        Rc::new(TimelineHost { plugin: vmx.half.id.clone() }),
+    )?;
+    lazy_signals(ctx, vmx, obj, binding::SERVICE, binding::SIGNALS)
 }
 
 /// Ordered user and assistant turn summaries for session `sid`.
@@ -259,7 +241,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
     let Some(t) = app.transcripts.get(sid) else {
         return Vec::new();
     };
-    let revert = app.session(sid).and_then(|i| i.revert.as_deref());
+    let revert = app.session(sid).and_then(opencode_kit::model::SessionInfo::revert);
     let busy = app.busy(sid);
     let mut out = Vec::new();
     struct PendingAssistant {
@@ -284,12 +266,9 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
         }
     };
 
-    for msg in &t.messages {
+    for msg in &t.messages[..t.visible_len(revert)] {
         match msg {
             Message::User { id, text } => {
-                if revert.is_some_and(|r| id.as_str() >= r) {
-                    break;
-                }
                 flush(&mut cur, &mut out, false);
                 let ts = opencode_kit::model::user_created(id).unwrap_or(0) as f64;
                 out.push(TurnSummary {
@@ -303,9 +282,6 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                 });
             }
             Message::Assistant(a) => {
-                if revert.is_some_and(|r| a.id.as_str() >= r) {
-                    break;
-                }
                 let entry = cur.get_or_insert_with(|| {
                     let ts = if a.created > 0 { a.created } else { a.completed.unwrap_or(0) };
                     PendingAssistant {
@@ -317,7 +293,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                     }
                 });
                 entry.steps += 1;
-                entry.all_settled &= a.completed.is_some() || a.error.is_some();
+                entry.all_settled &= a.completed.is_some() || a.has_error();
                 if entry.timestamp == 0.0 {
                     let ts = if a.created > 0 { a.created } else { a.completed.unwrap_or(0) };
                     if ts > 0 {
@@ -333,10 +309,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                     }
                 }
             }
-            Message::Note { id, .. } => {
-                if revert.is_some_and(|r| id.as_str() >= r) {
-                    break;
-                }
+            Message::Note { .. } => {
                 flush(&mut cur, &mut out, false);
             }
             Message::Notice(_) | Message::Compaction(_) => {}
@@ -352,7 +325,7 @@ pub fn turns_version_for(app: &App, sid: &str) -> u64 {
     sid.hash(&mut h);
     if !sid.is_empty() {
         (rune::Tracked::id(&app.transcripts), app.own_transcript_version(sid)).hash(&mut h);
-        app.session(sid).and_then(|i| i.revert.as_deref()).hash(&mut h);
+        app.session(sid).and_then(opencode_kit::model::SessionInfo::revert).hash(&mut h);
         app.busy(sid).hash(&mut h);
     }
     h.finish()
@@ -451,20 +424,19 @@ fn row_message_id(
             RowContent::TurnText { message, .. } | RowContent::Error { message, .. } => {
                 message_id_at(t, *message)
             }
-            RowContent::Turn { start, end, .. } | RowContent::ToolImages { start, end, .. } => {
+            RowContent::Turn { start, end, .. } => {
                 let (end, _) = rows.turn_bounds(*start, *end, false);
-                t.messages.get(*start..end).and_then(|slice| {
-                    slice.iter().find_map(|m| match m {
-                        Message::Assistant(a) => Some(a.id.clone()),
-                        _ => None,
-                    })
-                })
+                t.messages.get(*start..end).and_then(|s| s.iter().find_map(|m| match m { Message::Assistant(a) => Some(a.id.clone()), _ => None }))
+            }
+            RowContent::ToolImages { start, end, .. } => {
+                let (start, end) = (*start as usize, rows.turn_bounds(*start as usize, *end as usize, false).0);
+                t.messages.get(start..end).and_then(|s| s.iter().find_map(|m| match m { Message::Assistant(a) => Some(a.id.clone()), _ => None }))
             }
             RowContent::TurnTail { reply, anchor, .. }
             | RowContent::TurnFooter { reply, anchor, .. } => {
-                reply.and_then(|m| message_id_at(t, m)).or_else(|| message_id_at(t, *anchor))
+                reply.and_then(|m| message_id_at(t, m as usize)).or_else(|| message_id_at(t, *anchor as usize))
             }
-            RowContent::TurnDiff { from, .. } => Some(from.clone()),
+            RowContent::TurnDiff { from, .. } => Some((&**from).to_owned()),
             _ => None,
         };
         if id.is_some() {
@@ -511,8 +483,8 @@ fn find_row_for_message(app: &App, sid: &str, message_id: &str) -> Option<(Strin
             RowContent::TurnTail { reply, anchor, .. }
             | RowContent::TurnFooter { reply, anchor, .. } => {
                 let hit = reply.is_some_and(|m| {
-                    matches!(t.messages.get(m), Some(Message::Assistant(a)) if a.id == message_id)
-                }) || matches!(t.messages.get(*anchor), Some(Message::Assistant(a)) if a.id == message_id);
+                    matches!(t.messages.get(m as usize), Some(Message::Assistant(a)) if a.id == message_id)
+                }) || matches!(t.messages.get(*anchor as usize), Some(Message::Assistant(a)) if a.id == message_id);
                 if hit {
                     return Some((r.key.clone(), false));
                 }

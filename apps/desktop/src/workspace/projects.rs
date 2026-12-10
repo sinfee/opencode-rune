@@ -87,7 +87,7 @@ impl ProjectsHost for App {
     fn ensure_transcript(&mut self, session_id: &str) {
         self.transcripts
             .entry(session_id.to_owned())
-            .or_insert_with(|| Transcript { session: session_id.to_owned(), messages: Vec::new() });
+            .or_insert_with(|| Transcript::new(session_id.to_owned(), Vec::new()));
     }
 
     fn default_selection(&self) -> DefaultSelection {
@@ -339,7 +339,7 @@ impl ProjectsHost for App {
     }
 
     fn restore_composer_focus(&mut self) {
-        if self.fixture_run.stage.is_none() {
+        if self.has_composer() && self.fixture_run.stage.is_none() {
             self.composer.focused = true;
         }
     }
@@ -432,13 +432,56 @@ impl App {
         other_projects(self)
     }
 
+    pub fn is_project_closed(&self, id: &str) -> bool {
+        is_project_closed(self, id)
+    }
+
     pub fn hide_project(&mut self, id: &str, tx: &mut Tx) {
         let removed_dir = self.project(id).map(|p| p.directory.clone());
         let server = crate::plugin_host::services::session::server_id(crate::servers::runtime::active(self));
         hide_project(self, id, tx);
+        rune::Tracked::touch(&self.projects);
         if let Some(dir) = removed_dir {
             crate::plugin_host::workspace_removed(&server, &dir);
         }
+    }
+
+    /// Closes every open tab belonging to project `id` on `server` and hides the project from this
+    /// client until it is used again (`closeProject`, `project-sessions.ts`, `opencode#69108`).
+    pub fn close_project(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let Some(proj_dir) = crate::servers::runtime::with_server(self, server, |s| s.project(id).map(|p| p.directory.clone())).flatten() else {
+            return;
+        };
+        let target_key = opencode_servers::home::same_directory_key(&proj_dir);
+        let matching_uids: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.server == *server)
+            .filter(|t| {
+                let face = crate::view::tab_strip::face(self, t);
+                face.project.is_some_and(|p| p.id == id || opencode_servers::home::same_directory_key(&p.directory) == target_key)
+                    || opencode_servers::home::same_directory_key(&t.directory) == target_key
+            })
+            .map(|t| t.uid())
+            .collect();
+        for uid in matching_uids {
+            self.close_tab(&uid, tx);
+        }
+        crate::servers::runtime::with_server(self, server, |s| s.hide_project(id, tx));
+    }
+
+    /// Opens Settings directly to project `id` on `server` (`opencode#69108`).
+    pub fn open_project_settings(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
+        let Some(dir) = crate::servers::runtime::with_server(self, server, |s| s.project(id).map(|p| p.directory.clone())).flatten() else {
+            return;
+        };
+        if *server != *crate::servers::runtime::active(self) {
+            crate::servers::runtime::switch(self, server);
+        }
+        self.open_settings_page(
+            crate::settings::pages::Page::Project(dir, crate::settings::pages::project::Tab::General),
+            tx,
+        );
     }
 
     pub fn toggle_home_project(&mut self, id: &str, tx: &mut Tx) {
@@ -525,7 +568,7 @@ impl Feature<App> for ProjectsFeature {
                 opencode_i18n::key!("command.project.copyID"),
                 crate::commands::order::COPY_PROJECT,
                 |s, tx| {
-                    let id = s.active_session_id().and_then(|id| s.session(id)).map(|i| i.project.clone());
+                    let id = s.active_session_id().and_then(|id| s.session(id)).map(|i| i.project.as_str().to_owned());
                     s.copy_id(id, tx);
                 },
             )
@@ -534,7 +577,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(crate::view::home::browse::OVERLAY_ID)
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::view::home::browse::view(s, p, cx)
                 })
                 .with_key(crate::view::home::browse::key)
@@ -544,7 +587,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new("overlay.home_projects")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     crate::view::home::home_projects_popover(s, p).into_iter().flatten().collect()
                 })
                 .above("overlay.worktree_picker"),
@@ -561,7 +604,7 @@ impl Feature<App> for ProjectsFeature {
         builder.register_overlay(
             OverlayRegistration::<App>::new(REMOTE_PICKER_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     remote_picker::view::view(s, p, cx)
                 })
                 .above(crate::settings::PROVIDER_REMOVAL_OVERLAY_ID)
