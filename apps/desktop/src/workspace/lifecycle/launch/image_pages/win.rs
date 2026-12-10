@@ -168,6 +168,12 @@ pub(super) fn image() -> Option<Image> {
 }
 
 pub(super) fn prefetch(image: &Image, runs: &[(u32, u32)], config: &Config) {
+    prefetch_with(image, runs, config.ask_threads);
+}
+
+/// Asks Windows to bring `runs` into memory, from this thread and `threads - 1` more, each with
+/// a share of the runs that lie next to each other in the file.
+fn prefetch_with(image: &Image, runs: &[(u32, u32)], threads: usize) {
     // Win7 缺少此优化接口，按正常的按需分页方式启动。
     let prefetch = unsafe {
         type Prefetch = unsafe extern "system" fn(HANDLE, usize, *mut WIN32_MEMORY_RANGE_ENTRY, u32) -> i32;
@@ -175,12 +181,6 @@ pub(super) fn prefetch(image: &Image, runs: &[(u32, u32)], config: &Config) {
             .map(|symbol| std::mem::transmute::<_, Prefetch>(symbol))
     };
     let Some(prefetch) = prefetch else { return };
-    prefetch_with(image, runs, config.ask_threads);
-}
-
-/// Asks Windows to bring `runs` into memory, from this thread and `threads - 1` more, each with
-/// a share of the runs that lie next to each other in the file.
-fn prefetch_with(image: &Image, runs: &[(u32, u32)], threads: usize) {
     let gap = if threads > 1 { ASK_JOIN_MANY } else { ASK_JOIN_ONE };
     // As (address, bytes): a range entry holds a pointer, which no thread may be handed.
     let ranges: Vec<(usize, usize)> = join(runs.to_vec(), gap)
