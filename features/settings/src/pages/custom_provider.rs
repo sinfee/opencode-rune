@@ -252,12 +252,12 @@ pub(super) fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El 
         _ => return row().child(
             widgets::button(t!("rune.customProvider.add"), ButtonVariant::Outline)
                 .disabled(matches!(phase, Phase::Saving(_) | Phase::SavingKey(_) | Phase::RetryKey(_)))
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| {
+                .on_press(move |s: &mut H, tx: &mut Tx| {
                     tx.instant();
                     s.settings_pages_mut().custom_provider.phase = Phase::Editing(Box::new(Form::new(target.clone())));
                     tx.focus("settings-custom-provider-id", true);
                 })
-                .build(kit(p))
+                .build(&kit(p))
                 .key("settings-custom-provider-add"),
         ),
     };
@@ -267,7 +267,7 @@ pub(super) fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El 
         let input = if secure { input.secure() } else { input };
         col().gap(6.0)
             .child(text(label).font(super::NAME).color(p.text))
-            .child(input.build(kit(p)).key(key))
+            .child(input.build(&kit(p)).key(key))
     };
     let adapter_label = t!("rune.customProvider.adapter");
     let mut body = col().w_full().gap(12.0);
@@ -296,13 +296,13 @@ pub(super) fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El 
     body.child(row().gap(8.0)
         .child(widgets::button(save_label, ButtonVariant::Submit)
             .disabled(busy || (retry && form.key.text.trim().is_empty()))
-            .on_press_tx(|s: &mut H, tx: &mut Tx| submit(s, tx))
-            .build(kit(p)).key("settings-custom-provider-save").busy(busy))
+            .on_press(|s: &mut H, tx: &mut Tx| submit(s, tx))
+            .build(&kit(p)).key("settings-custom-provider-save").busy(busy))
         .child(widgets::button(t!("common.cancel"), ButtonVariant::Ghost).disabled(busy)
-            .on_press_tx(|s: &mut H, tx: &mut Tx| {
+            .on_press(|s: &mut H, tx: &mut Tx| {
                 tx.instant();
                 s.settings_pages_mut().custom_provider.phase = Phase::Closed;
                 tx.focus("settings-custom-provider-add", true);
             })
-            .build(kit(p)).key("settings-custom-provider-cancel")))
+            .build(&kit(p)).key("settings-custom-provider-cancel")))
 }
