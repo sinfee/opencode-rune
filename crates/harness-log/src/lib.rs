@@ -3,7 +3,8 @@
 //! system's microphone page), so a scripted run never opens anything on the person's desktop.
 //! Off unless the app turned it on at launch ([`configure`]).
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 mod path;
 
